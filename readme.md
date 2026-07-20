@@ -117,7 +117,7 @@ NOTE: do not submit human play scores, my human play score is there only as a qu
 | Baseline                | 256          | 3314  | down left greedy   | 20 July |
 | Baseline                | 512          | 3662  | Q Learning         | 20 July |
 | Baseline                | 256          | 2396  | Deep Q Learning    | 20 July |
-| Jo                      |              |       | Human Play         | 20 July |
+| Jo                      | 512          | 7522  | Human Play         | 20 July |
 | Jo                      |              |       | Deep Q Learning    | 20 July |
 |                         |              |       |                    |         |
 |                         |              |       |                    |         |
@@ -128,3 +128,7 @@ NOTE: do not submit human play scores, my human play score is there only as a qu
 |                         |              |       |                    |         |
 |                         |              |       |                    |         |
 
+
+
+FINAL CHALLENGE! 
+Big points and plushies for any good algorithms or methods for determining if a score is real or fake (or possible)
