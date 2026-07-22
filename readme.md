@@ -118,7 +118,7 @@ NOTE: do not submit human play scores, my human play score is there only as a qu
 | Baseline                | 512          | 3662  | Q Learning         | 20 July |
 | Baseline                | 256          | 2396  | Deep Q Learning    | 20 July |
 | Jo                      | 512          | 7522  | Human Play         | 20 July |
-| Jo                      |              |       | Deep Q Learning    | 20 July |
+| Jo                      | 1024         | 14088 | Deep Q Learning    | 22 July | 
 |                         |              |       |                    |         |
 |                         |              |       |                    |         |
 |                         |              |       |                    |         |
@@ -128,7 +128,7 @@ NOTE: do not submit human play scores, my human play score is there only as a qu
 |                         |              |       |                    |         |
 |                         |              |       |                    |         |
 
-
+bonus points if you beat me with deep q learning. i spent 2 days tuning and training. if you do better, let me know asap! :)
 
 FINAL CHALLENGE! 
 Big points and plushies for any good algorithms or methods for determining if a score is real or fake (or possible)
