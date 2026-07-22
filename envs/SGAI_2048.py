@@ -73,7 +73,10 @@ class SGAI_2048(gymnasium.Env):
         self.font_ = None
 
     def _get_obs(self):
-        return self.board
+        # copy, not reference: the slide methods mutate self.board in place, so
+        # returning the live array would alias every previously returned obs to
+        # the current board state (corrupting e.g. RL replay buffers)
+        return self.board.copy()
 
     def _get_info(self, action: str) -> Dict:
         return {
