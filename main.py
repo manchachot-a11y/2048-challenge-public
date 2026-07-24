@@ -1,4 +1,5 @@
 import random
+import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -8,6 +9,7 @@ from constants import base_4_shapes, base_6_shapes
 
 ALPHA = 0.15
 GAMMA = 0.95
+MODEL_FILE = "2048_ntuple_weights.npz"
 
 def get_rotations_and_flips(tuple_indices):
     def idx_to_rc(i): return(i // 4, i % 4)
@@ -43,6 +45,21 @@ TABLE_6 = np.zeros(16777216, dtype=np.float32)
 
 TOTAL_TUPLE_EVALS = len(PATTERNS_4) + len(PATTERNS_6)
 
+def save_model(filepath=MODEL_FILE):
+    np.savez_compressed(filepath, table4=TABLE_4, table6=TABLE_6)
+    print(f"Model weights saved to {filepath}")
+
+def load_model(filepath=MODEL_FILE):
+    global TABLE_4, TABLE_6
+    if os.path.exists(filepath):
+        with np.load(filepath) as data:
+            TABLE_4 = data["table4"]
+            TABLE_6 = data["table6"]
+        print(f"Successfully loaded existing model weights from {filepath}")
+        return True
+    print(f"No existing weights found at {filepath}")
+    return False
+
 def value_heuristic(board_log2):  # vectorized heuristic
     t4 = board_log2[PATTERNS_4]
     idx4 = (t4[:, 0] << 12) | (t4[:, 1] << 8) | (t4[:, 2] << 4) | t4[:, 3]
@@ -52,7 +69,9 @@ def value_heuristic(board_log2):  # vectorized heuristic
     idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
     val6 = TABLE_6[idx6].sum()
 
-    return float(val4 + val6)
+    tile_bonus = float(np.sum(board_log2 ** 2)) * 0.1
+
+    return float(val4 + val6 + tile_bonus)
 
 def play_greedy_move(board):  # 100% pure greedy policy
     best_score = -float('inf')
@@ -81,13 +100,13 @@ def e_greedy_select_move(board, epsilon=0.1): # update to only make legal moves
     else:
         return play_greedy_move(board)
 
-def update_value_function(board_before_log2, board_after_log2, reward: float, is_terminal: bool = False): # new corrected value function
+def update_value_function(board_before_log2, board_after_log2, reward: float, is_terminal: bool = False, alpha: float = ALPHA): # new corrected value function
     """TD(0) update using full state value V(s')"""
     v_old = value_heuristic(board_before_log2) 
     v_next = 0.0 if is_terminal else value_heuristic(board_after_log2) # correct value for entire board state
 
     td_error = reward + (GAMMA * v_next) - v_old
-    delta = (ALPHA / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
+    delta = (alpha / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
 
     # update 4-tuples
     t4 = board_before_log2[PATTERNS_4]
@@ -99,35 +118,167 @@ def update_value_function(board_before_log2, board_after_log2, reward: float, is
     idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
     np.add.at(TABLE_6, idx6, delta)
 
+
+def expectimax_chance_node(afterstate_raw: tuple, depth: int) -> float:
+    empty_indices = [i for i, val in enumerate(afterstate_raw) if val == 0]
+
+    # if no empty cells, game over
+    if not empty_indices:
+        return 0.0
+
+    total_expected_value = 0.0
+    num_empty = len(empty_indices)
+
+    # loop over every empty cell
+    for idx in empty_indices:
+        # try spawning a '2' tile
+        board_2 = list(afterstate_raw)
+        board_2[idx] = 2
+        board_2_tuple = tuple(board_2)
+
+        # try spawning a '4' tile
+        board_4 = list(afterstate_raw)
+        board_4[idx] = 4
+        board_4_tuple = tuple(board_4)
+
+        # if we reached max depth, evalueate leaf nodes with n-tuple
+        if depth == 1:
+            val_2 = value_heuristic(board_to_log2(board_2_tuple))
+            val_4 = value_heuristic(board_to_log2(board_4_tuple))
+        else:
+            # otherwise recurse deeper into next player turn (MAX node)
+            val_2 = expectimax_max_node(board_2_tuple, depth - 1)
+            val_4 = expectimax_max_node(board_4_tuple, depth - 1)
+
+        # add weigthed probability
+        total_expected_value += (0.9 * val_2 + 0.1 * val_4) / num_empty
+
+    return total_expected_value
+
+def expectimax_max_node(raw_board: tuple, depth: int) -> float:
+    """Finds maximum expected score across legal actions"""
+    best_value = -float('inf')
+    has_legal_move = False
+
+    for action in [0, 1, 2, 3]:
+        afterstate_raw, reward = simulate_fast_move(raw_board, action)
+        if afterstate_raw != raw_board:
+            has_legal_move = True
+
+            if depth == 1:
+                value = reward + value_heuristic(board_to_log2(afterstate_raw))
+            else:
+                value = reward + expectimax_chance_node(afterstate_raw, depth - 1)
+
+            if value > best_value:
+                best_value = value
+
+    return best_value if has_legal_move else 0.0
+
+def play_expectimax_move(raw_board: tuple, depth: int = 2) -> int:
+    """Selects the optimal action using N-ply Expectimax Search"""
+    best_score = -float('inf')
+    best_action = 0
+
+    for action in [0, 1, 2, 3]:
+        afterstate_raw, reward = simulate_fast_move(raw_board, action)
+
+        if afterstate_raw != raw_board:
+            if depth == 1:
+                value = reward + value_heuristic(board_to_log2(afterstate_raw))
+            else:
+                value = reward + expectimax_chance_node(afterstate_raw, depth)
+
+            if value > best_score:
+                best_score = value
+                best_action = action
+
+    return best_action
+
+
+def train_with_expectimax(num_episodes: int = 100, depth: int = 2):
+    """
+    Plays episodes using Expectimax search for action selection 
+    and updates the N-Tuple value functions online during search.
+    """
+    print(f"Starting Expectimax Training")
+    
+    env = FastSGAI_2048()
+    scores = []
+
+    for episode in range(1, num_episodes + 1):
+        env.reset()
+        prev_afterstate_log2 = None
+
+        while not env.game_over:
+            board_before_raw = env.board_tuple
+            action = play_expectimax_move(board_before_raw, depth=depth)
+
+            curr_afterstate_raw, reward = simulate_fast_move(board_before_raw, action)
+            curr_afterstate_log2 = board_to_log2(curr_afterstate_raw)
+
+            if prev_afterstate_log2 is not None:
+                update_value_function(
+                    prev_afterstate_log2, 
+                    curr_afterstate_log2, 
+                    reward, 
+                    is_terminal=False
+                )
+
+            env.step(action)
+            prev_afterstate_log2 = curr_afterstate_log2
+
+        if prev_afterstate_log2 is not None:
+            update_value_function(prev_afterstate_log2, None, 0.0, is_terminal=True)
+
+        final_score = env.total_score
+        max_tile = max(env.board_tuple)
+        scores.append(final_score)
+
+        if episode:
+            recent_avg = np.mean(scores[-10:])
+            print(f"Episode {episode:4d}/{num_episodes}\n"
+                  f"Score: {final_score:7d}\n"
+                  f"Avg (last 10): {recent_avg:7.1f}\n"
+                  f"Max Tile: {max_tile:5d}\n\n")
+
+    return scores
+
+
 def main():
+    load_model()
     env = FastSGAI_2048()
     obs, _ = env.reset()
     prev_afterstate_log2 = None
     scores = []
+    total_episodes = 50_000
     try:
-        for episode in range(2_000):
+        for episode in range(1, total_episodes + 1):
+            epsilon = max(0.001, 0.05 * (1.0 - episode / 50000))
+            alpha = max(0.005, 0.05 * (1.0 - 0.8 * (episode / 50000)))
             if episode % 100 == 0:
                 print(f"Episode {episode}")
+            
+            # save checkpoint every 1000 episodes
+            if episode > 0 and episode % 1000 == 0:
+                save_model()
+
             while not env.game_over:
                 board_before_log2 = board_to_log2(env.board_tuple)
-                action = e_greedy_select_move(env.board_tuple, epsilon=0.1)
-
+                action = e_greedy_select_move(env.board_tuple, epsilon=epsilon)
                 # take action to produce current afterstate and immediate reward
                 curr_afterstate, reward = simulate_fast_move(env.board_tuple, action)
                 curr_afterstate_log2 = board_to_log2(curr_afterstate)
-                
                 # update using afterstate
                 if prev_afterstate_log2 is not None:
-                    update_value_function(prev_afterstate_log2, curr_afterstate_log2, reward, is_terminal=False)
+                    update_value_function(prev_afterstate_log2, curr_afterstate_log2, reward, is_terminal=False, alpha=alpha)
                 # this spawns a stochastic tile
                 env.step(action)
-
                 # cache current afterstate for the next iteration
                 prev_afterstate_log2 = curr_afterstate_log2
-
             # terminal update for final afterstate before game over
             if prev_afterstate_log2 is not None:
-                update_value_function(prev_afterstate_log2, None, 0.0, is_terminal=True)
+                update_value_function(prev_afterstate_log2, None, 0.0, is_terminal=True, alpha=alpha)
 
             scores.append(env.total_score)
             env.reset()
@@ -135,6 +286,7 @@ def main():
         print(e)
 
     finally:
+        save_model()
         x = range(len(scores))
         y = np.array(scores)
 
@@ -160,3 +312,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+    train_with_expectimax(50, 2)
+    save_model()
