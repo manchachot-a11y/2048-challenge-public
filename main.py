@@ -41,47 +41,68 @@ PATTERNS_4 = np.array(all_4_patterns, dtype=np.int32)
 PATTERNS_6 = np.array(all_6_patterns, dtype=np.int32)
 
 TABLE_4 = np.zeros(65536, dtype=np.float32)
-TABLE_6 = np.zeros(16777216, dtype=np.float32)
+TABLE_6_STAGE_1 = np.zeros(16777216, dtype=np.float32)
+TABLE_6_STAGE_2 = np.zeros(16777216, dtype=np.float32)
 
 TOTAL_TUPLE_EVALS = len(PATTERNS_4) + len(PATTERNS_6)
 
 def save_model(filepath=MODEL_FILE):
-    np.savez_compressed(filepath, table4=TABLE_4, table6=TABLE_6)
-    print(f"Model weights saved to {filepath}")
+    """Saves MS-TD tables to a compressed NumPy file."""
+    np.savez_compressed(
+        filepath, 
+        table4=TABLE_4, 
+        table6_s1=TABLE_6_STAGE_1, 
+        table6_s2=TABLE_6_STAGE_2
+    )
+    print(f"MS-TD model weights saved to {filepath}")
+
 
 def load_model(filepath=MODEL_FILE):
-    global TABLE_4, TABLE_6
+    """Loads MS-TD tables from file. fully backwards compatible"""
+    global TABLE_4, TABLE_6_STAGE_1, TABLE_6_STAGE_2
     if os.path.exists(filepath):
         with np.load(filepath) as data:
             TABLE_4 = data["table4"]
-            TABLE_6 = data["table6"]
-        print(f"Successfully loaded existing model weights from {filepath}")
+            if "table6_s1" in data:
+                TABLE_6_STAGE_1 = data["table6_s1"]
+                TABLE_6_STAGE_2 = data["table6_s2"]
+                print(f"Loaded mstd from {filepath}")
+            elif "table6" in data:
+                TABLE_6_STAGE_1 = data["table6"].copy()
+                TABLE_6_STAGE_2 = data["table6"].copy()
+                print(f"converted to mstd from {filepath}!")
         return True
     print(f"No existing weights found at {filepath}")
     return False
 
-def value_heuristic(board_log2):  # vectorized heuristic
+def get_stage(board_tuple: tuple) -> int:
+    """returns 1 or 2"""
+    return 2 if max(board_tuple) >= 2048 else 1
+
+def value_heuristic(board_log2, stage: int = 1): # vectorized heuristic
     t4 = board_log2[PATTERNS_4]
     idx4 = (t4[:, 0] << 12) | (t4[:, 1] << 8) | (t4[:, 2] << 4) | t4[:, 3]
     val4 = TABLE_4[idx4].sum()
-
+    # select table for active stage (Stage 1 or Stage 2)
+    active_table6 = TABLE_6_STAGE_2 if stage == 2 else TABLE_6_STAGE_1
     t6 = board_log2[PATTERNS_6]
     idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
-    val6 = TABLE_6[idx6].sum()
-
+    val6 = active_table6[idx6].sum()
+    # high tile bonus
     tile_bonus = float(np.sum(board_log2 ** 2)) * 0.1
-
     return float(val4 + val6 + tile_bonus)
 
 def play_greedy_move(board):  # 100% pure greedy policy
     best_score = -float('inf')
     best_action = None
+    stage = get_stage(board)
     for action in [0, 1, 2, 3]:
         afterstate, reward = simulate_fast_move(board, action)
         if afterstate != board:  # check for legal move (no -10 reward)
             # was maximizing afterstate value. had no incentive to merge
             afterstate_log2 = board_to_log2(afterstate)
-            value = reward + value_heuristic(afterstate_log2)  # include merge reward in value calculation
+            after_stage = get_stage(afterstate)
+            value = reward + value_heuristic(afterstate_log2, stage=after_stage)  # include merge reward in value calculation
             if value > best_score:
                 best_score = value
                 best_action = action
@@ -100,10 +121,16 @@ def e_greedy_select_move(board, epsilon=0.1): # update to only make legal moves
     else:
         return play_greedy_move(board)
 
-def update_value_function(board_before_log2, board_after_log2, reward: float, is_terminal: bool = False, alpha: float = ALPHA): # new corrected value function
+def update_value_function(board_before_log2, board_after_log2, reward: float, raw_before: tuple, raw_after: tuple, is_terminal: bool = False, alpha: float = ALPHA): # devious function header holy
     """TD(0) update using full state value V(s')"""
-    v_old = value_heuristic(board_before_log2) 
-    v_next = 0.0 if is_terminal else value_heuristic(board_after_log2) # correct value for entire board state
+    stage_before = get_stage(raw_before)
+    v_old = value_heuristic(board_before_log2)
+
+    if is_terminal:
+        v_next = 0.0
+    else:
+        stage_after = get_stage(raw_after)
+        v_next = value_heuristic(board_after_log2, stage=stage_after)
 
     td_error = reward + (GAMMA * v_next) - v_old
     delta = (alpha / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
@@ -113,10 +140,11 @@ def update_value_function(board_before_log2, board_after_log2, reward: float, is
     idx4 = (t4[:, 0] << 12) | (t4[:, 1] << 8) | (t4[:, 2] << 4) | t4[:, 3]
     np.add.at(TABLE_4, idx4, delta)
 
-    # update 6-tuples
+    # update 6-tuples only for active stage
+    active_table6 = TABLE_6_STAGE_2 if stage_before == 2 else TABLE_6_STAGE_1
     t6 = board_before_log2[PATTERNS_6]
     idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
-    np.add.at(TABLE_6, idx6, delta)
+    np.add.at(active_table6, idx6, delta)
 
 
 def expectimax_chance_node(afterstate_raw: tuple, depth: int) -> float:
@@ -257,31 +285,53 @@ def main():
             epsilon = max(0.001, 0.05 * (1.0 - episode / 50000))
             alpha = max(0.005, 0.05 * (1.0 - 0.8 * (episode / 50000)))
             if episode % 100 == 0:
-                print(f"Episode {episode}")
+                avg100 = np.mean(scores[-100:]) if len(scores) >= 100 else np.mean(scores)
+                print(f"Episode {episode:5d}/{total_episodes} | 100-Ep Avg Score: {avg100:7.1f} | eps={epsilon:.4f} | alpha={alpha:.4f}")
             
             # save checkpoint every 1000 episodes
             if episode > 0 and episode % 1000 == 0:
                 save_model()
 
+            env.reset()
+            prev_afterstate_log2 = None
+            prev_afterstate_raw = None
+            prev_reward = 0.0
+
             while not env.game_over:
-                board_before_log2 = board_to_log2(env.board_tuple)
-                action = e_greedy_select_move(env.board_tuple, epsilon=epsilon)
+                raw_board = env.board_tuple
+                action = e_greedy_select_move(raw_board, epsilon=epsilon)
                 # take action to produce current afterstate and immediate reward
-                curr_afterstate, reward = simulate_fast_move(env.board_tuple, action)
-                curr_afterstate_log2 = board_to_log2(curr_afterstate)
+                curr_afterstate_raw, reward = simulate_fast_move(env.board_tuple, action)
+                curr_afterstate_log2 = board_to_log2(curr_afterstate_raw)
                 # update using afterstate
                 if prev_afterstate_log2 is not None:
-                    update_value_function(prev_afterstate_log2, curr_afterstate_log2, reward, is_terminal=False, alpha=alpha)
+                    update_value_function(
+                        prev_afterstate_log2, 
+                        curr_afterstate_log2, 
+                        prev_reward, 
+                        raw_before=prev_afterstate_raw, 
+                        raw_after=curr_afterstate_raw, 
+                        alpha=alpha, 
+                        is_terminal=False
+                    )
                 # this spawns a stochastic tile
                 env.step(action)
                 # cache current afterstate for the next iteration
                 prev_afterstate_log2 = curr_afterstate_log2
+                prev_afterstate_raw = curr_afterstate_raw
             # terminal update for final afterstate before game over
             if prev_afterstate_log2 is not None:
-                update_value_function(prev_afterstate_log2, None, 0.0, is_terminal=True, alpha=alpha)
+                update_value_function(
+                    prev_afterstate_log2, 
+                    None, 
+                    prev_reward, 
+                    raw_before=prev_afterstate_raw, 
+                    raw_after=None, 
+                    alpha=alpha, 
+                    is_terminal=True
+                )
 
             scores.append(env.total_score)
-            env.reset()
     except Exception as e:
         print(e)
 
