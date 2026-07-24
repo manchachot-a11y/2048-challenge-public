@@ -2,8 +2,9 @@ import random
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from utils.game_utils import simulate_fast_move, board_to_log2, tuple_to_index
+from utils.game_utils import simulate_fast_move, board_to_log2
 from envs.FastSGAI_2048 import FastSGAI_2048
+from constants import base_4_shapes, base_6_shapes
 
 ALPHA = 0.15
 GAMMA = 0.95
@@ -26,30 +27,32 @@ def get_rotations_and_flips(tuple_indices):
             sym_tuples.append(tuple(transformed))
     return list(set(sym_tuples))
 
-base_shapes = [
-    (0, 1, 2, 3),          # 4-line
-    (0, 1, 4, 5),          # 2×2 square
-    (0, 1, 2, 4, 5, 6),    # 2×3 rectangle
-    (0, 1, 2, 4, 8, 12),   # L-shapes
-]
+all_4_patterns = []
+for base in base_4_shapes:
+    all_4_patterns.extend(get_rotations_and_flips(base))
 
-NTUPLE_GROUPS = []
-for base in base_shapes:
-    syms = get_rotations_and_flips(base)
-    size = 16777216 if len(base) == 6 else 65536
-    shared_array = np.zeros(size, dtype=np.float32)
-    NTUPLE_GROUPS.append((shared_array, syms))
+all_6_patterns = []
+for base in base_6_shapes:
+    all_6_patterns.extend(get_rotations_and_flips(base))
 
-TOTAL_TUPLE_EVALS = sum(len(syms) for _, syms in NTUPLE_GROUPS)
+PATTERNS_4 = np.array(all_4_patterns, dtype=np.int32)
+PATTERNS_6 = np.array(all_6_patterns, dtype=np.int32)
 
-def value_heuristic(board):  # updated value heuristic
-    total_val = 0.0
-    for shared_array, sym_indices_list in NTUPLE_GROUPS: # for dict, list of symmetric indices in zipped lists
-        for idxs in sym_indices_list:
-            key = tuple(board[i] for i in idxs)
-            idx = tuple_to_index(key)
-            total_val += shared_array[idx]
-    return total_val
+TABLE_4 = np.zeros(65536, dtype=np.float32)
+TABLE_6 = np.zeros(16777216, dtype=np.float32)
+
+TOTAL_TUPLE_EVALS = len(PATTERNS_4) + len(PATTERNS_6)
+
+def value_heuristic(board_log2):  # vectorized heuristic
+    t4 = board_log2[PATTERNS_4]
+    idx4 = (t4[:, 0] << 12) | (t4[:, 1] << 8) | (t4[:, 2] << 4) | t4[:, 3]
+    val4 = TABLE_4[idx4].sum()
+
+    t6 = board_log2[PATTERNS_6]
+    idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
+    val6 = TABLE_6[idx6].sum()
+
+    return float(val4 + val6)
 
 def play_greedy_move(board):  # 100% pure greedy policy
     best_score = -float('inf')
@@ -78,19 +81,23 @@ def e_greedy_select_move(board, epsilon=0.1): # update to only make legal moves
     else:
         return play_greedy_move(board)
 
-def update_value_function(board_before_log2: tuple, board_after_log2: tuple, reward: float, is_terminal: bool = False): # new corrected value function
+def update_value_function(board_before_log2, board_after_log2, reward: float, is_terminal: bool = False): # new corrected value function
     """TD(0) update using full state value V(s')"""
     v_old = value_heuristic(board_before_log2) 
     v_next = 0.0 if is_terminal else value_heuristic(board_after_log2) # correct value for entire board state
 
     td_error = reward + (GAMMA * v_next) - v_old
-    delta_per_tuple = (ALPHA / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
-    
-    for shared_array, sym_indices_list in NTUPLE_GROUPS: # iterate over tuple indices and LUTs
-        for idxs in sym_indices_list:
-            key = tuple(board_before_log2[i] for i in idxs)
-            idx = tuple_to_index(key)
-            shared_array[idx] += delta_per_tuple
+    delta = (ALPHA / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
+
+    # update 4-tuples
+    t4 = board_before_log2[PATTERNS_4]
+    idx4 = (t4[:, 0] << 12) | (t4[:, 1] << 8) | (t4[:, 2] << 4) | t4[:, 3]
+    np.add.at(TABLE_4, idx4, delta)
+
+    # update 6-tuples
+    t6 = board_before_log2[PATTERNS_6]
+    idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
+    np.add.at(TABLE_6, idx6, delta)
 
 def main():
     env = FastSGAI_2048()

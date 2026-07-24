@@ -1,4 +1,8 @@
 from envs.FastSGAI_2048 import get_left_slide, rebuild_from_cols
+import numpy as np
+from constants import LOG2_DICT
+
+LOG2_LUT = {}
 
 def simulate_fast_move(board_tuple, action):
     """
@@ -35,7 +39,9 @@ def simulate_fast_move(board_tuple, action):
         return rebuild_from_cols(c1, c2, c3, c4), s1 + s2 + s3 + s4
 
 def board_to_log2(board):
-    return tuple(0 if x == 0 else x.bit_length() - 1 for x in board)
+    if board not in LOG2_LUT:
+        LOG2_LUT[board] = np.array([LOG2_DICT.get(x, 0) for x in board], dtype=np.int32)
+    return LOG2_LUT[board]
 
 def tuple_to_index(t):
     if len(t) == 6:
