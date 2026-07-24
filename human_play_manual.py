@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 from typing import List, Dict, Union
 import pygame
 from envs.SGAI_2048 import SGAI_2048, Act2048, logger
+#from envs.FastSGAI_2048 import FastSGAI_2048, Act2048, logger
 
 logger.setLevel(logging.INFO)
 
