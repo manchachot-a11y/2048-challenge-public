@@ -5,27 +5,42 @@ import matplotlib.pyplot as plt
 from utils.game_utils import simulate_fast_move
 from envs.FastSGAI_2048 import FastSGAI_2048
 
-ALPHA = 0.02
+ALPHA = 0.15
 GAMMA = 0.95
 
-NTUPLE_INDICES = [
-    # 4 rows
-    (0, 1, 2, 3), (4, 5, 6, 7), (8, 9, 10, 11), (12, 13, 14, 15),
-    # 4 columns
-    (0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
-    # 4 2x2 squares
-    (0, 1, 4, 5), (2, 3, 6, 7), (8, 9, 12, 13), (10, 11, 14, 15),
-]
-NTUPLE_DICTS = [{} for _ in NTUPLE_INDICES]
+def get_rotations_and_flips(tuple_indices):
+    def idx_to_rc(i): return(i // 4, i % 4)
+    def rc_to_idx(row, col): return row * 4 + col
+    coords = [idx_to_rc(i) for i in tuple_indices]
+    sym_tuples = []
+    for rot in range(4):
+        for flip in [False, True]:
+            transformed = []
+            for row, col in coords:
+                if rot == 0: rot_r, rot_c = row, col            # 0
+                elif rot == 1: rot_r, rot_c = col, 3-row        # 90 clockwise
+                elif rot == 2: rot_r, rot_c, = 3-row, 3-col     # 180
+                elif rot == 3: rot_r, rot_c = 3-col, row        # 270 clockwise
+                if flip: rot_c = 3 - rot_c                  # horizontal reflection
+                transformed.append(rc_to_idx(rot_r, rot_c))
+            sym_tuples.append(tuple(transformed))
+    return list(set(sym_tuples))
 
-def lookup_ntuple_value(board: tuple, indices: tuple, ntuple_dict: dict):
-    return ntuple_dict.get(tuple(board[i] for i in indices), 0)
+base_shapes = [(0, 1, 2, 3), (0, 1, 4, 5)]  # Line shape & 2x2 Square shape
+NTUPLE_GROUPS = []
+for base in base_shapes:
+    syms = get_rotations_and_flips(base)
+    shared_dict = {}  # One dictionary for all 8 orientations
+    NTUPLE_GROUPS.append((shared_dict, syms))
 
-def value_heuristic(board):    # simple value heuristic
+TOTAL_TUPLE_EVALS = sum(len(syms) for _, syms in NTUPLE_GROUPS)
+
+def value_heuristic(board):  # updated value heuristic
     total_val = 0.0
-    for d, idxs in zip(NTUPLE_DICTS, NTUPLE_INDICES): # for dict, indices in zipped lists
-        key = tuple(board[i] for i in idxs)
-        total_val += d.get(key, 0.0)
+    for shared_dict, sym_indices_list in NTUPLE_GROUPS: # for dict, list of symmetric indices in zipped lists
+        for idxs in sym_indices_list:
+            key = tuple(board[i] for i in idxs)
+            total_val += shared_dict.get(key, 0.0)
     return total_val
 
 def play_greedy_move(board):  # 100% pure greedy policy
@@ -60,66 +75,70 @@ def update_value_function(board_before: tuple, board_after: tuple, reward: float
     v_next = 0.0 if is_terminal else value_heuristic(board_after) # correct value for entire board state
 
     td_error = reward + (GAMMA * v_next) - v_old
-    delta_per_tuple = (ALPHA / len(NTUPLE_INDICES)) * td_error # calculate gradient updates
-
-    for d, idxs in zip(NTUPLE_DICTS, NTUPLE_INDICES): # iterate over tuple indices and LUTs
-        key = tuple(board_before[i] for i in idxs)
-        d[key] = d.get(key, 0.0) + delta_per_tuple 
+    delta_per_tuple = (ALPHA / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
+    
+    for shared_dict, sym_indices_list in NTUPLE_GROUPS: # iterate over tuple indices and LUTs
+        for idxs in sym_indices_list:
+            key = tuple(board_before[i] for i in idxs)
+            shared_dict[key] = shared_dict.get(key, 0.0) + delta_per_tuple 
 
 def main():
     env = FastSGAI_2048()
     obs, _ = env.reset()
     prev_afterstate = None
     scores = []
-    for episode in range(2000):
-        if episode % 100 == 0:
-            print(f"Episode {episode}")
-        while not env.game_over:
-            board_before = env.board_tuple
-            action = e_greedy_select_move(board_before, epsilon=0.1)
+    try:
+        for episode in range(2_000):
+            if episode % 100 == 0:
+                print(f"Episode {episode}")
+            while not env.game_over:
+                board_before = env.board_tuple
+                action = e_greedy_select_move(board_before, epsilon=0.1)
 
-            # take action to produce current afterstate and immediate reward
-            curr_afterstate, reward = simulate_fast_move(board_before, action)
-            
-            # update using afterstate
+                # take action to produce current afterstate and immediate reward
+                curr_afterstate, reward = simulate_fast_move(board_before, action)
+                
+                # update using afterstate
+                if prev_afterstate is not None:
+                    update_value_function(prev_afterstate, curr_afterstate, reward, is_terminal=False)
+                # this spawns a stochastic tile
+                env.step(action)
+
+                # cache current afterstate for the next iteration
+                prev_afterstate = curr_afterstate
+
+            # terminal update for final afterstate before game over
             if prev_afterstate is not None:
-                update_value_function(prev_afterstate, curr_afterstate, reward, is_terminal=False)
-            # this spawns a stochastic tile
-            env.step(action)
+                update_value_function(prev_afterstate, None, 0.0, is_terminal=True)
 
-            # cache current afterstate for the next iteration
-            prev_afterstate = curr_afterstate
+            scores.append(env.total_score)
+            env.reset()
+    except Exception as e:
+        print(e)
 
-        # terminal update for final afterstate before game over
-        if prev_afterstate is not None:
-           update_value_function(prev_afterstate, None, 0.0, is_terminal=True)
+    finally:
+        x = range(len(scores))
+        y = np.array(scores)
 
-        scores.append(env.total_score)
-        env.reset()
-        
+        window_size = 100
 
-    x = range(len(scores))
-    y = np.array(scores)
+        y_smooth = pd.Series(y).rolling(window=window_size, min_periods=1).mean()
+        plt.figure(figsize=(10, 6))
+        plt.plot(x, y, alpha=0.25, color="gray", label="Raw Score")
+        plt.plot(
+            x,
+            y_smooth,
+            color="red",
+            linewidth=2,
+            label=f"{window_size}-Episode Moving Avg",
+        )
 
-    window_size = 100
-
-    y_smooth = pd.Series(y).rolling(window=window_size, min_periods=1).mean()
-    plt.figure(figsize=(10, 6))
-    plt.plot(x, y, alpha=0.25, color="gray", label="Raw Score")
-    plt.plot(
-        x,
-        y_smooth,
-        color="red",
-        linewidth=2,
-        label=f"{window_size}-Episode Moving Avg",
-    )
-
-    plt.xlabel("Episode")
-    plt.ylabel("Score")
-    plt.title("Score vs. Episode")
-    plt.legend()
-    plt.grid(True, linestyle="--", alpha=0.5)
-    plt.show()
+        plt.xlabel("Episode")
+        plt.ylabel("Score")
+        plt.title("Score vs. Episode")
+        plt.legend()
+        plt.grid(True, linestyle="--", alpha=0.5)
+        plt.show()
 
 if __name__ == "__main__":
     main()
