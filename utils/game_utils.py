@@ -1,0 +1,35 @@
+from envs.FastSGAI_2048 import get_left_slide, rebuild_from_cols
+
+def simulate_fast_move(board_tuple, action):
+    """
+    Executes a slide on the 1d tuple and returns (new_board_tuple, reward)
+    This method does not spawn a random tile.
+    0=UP, 1=DOWN, 2=LEFT, 3=RIGHT
+    """
+    if action == 2: # LEFT
+        r1, s1 = get_left_slide(board_tuple[0:4])
+        r2, s2 = get_left_slide(board_tuple[4:8])
+        r3, s3 = get_left_slide(board_tuple[8:12])
+        r4, s4 = get_left_slide(board_tuple[12:16])
+        return r1 + r2 + r3 + r4, s1 + s2 + s3 + s4
+        
+    elif action == 3: # RIGHT
+        r1, s1 = get_left_slide(board_tuple[0:4][::-1]); r1 = r1[::-1]
+        r2, s2 = get_left_slide(board_tuple[4:8][::-1]); r2 = r2[::-1]
+        r3, s3 = get_left_slide(board_tuple[8:12][::-1]); r3 = r3[::-1]
+        r4, s4 = get_left_slide(board_tuple[12:16][::-1]); r4 = r4[::-1]
+        return r1 + r2 + r3 + r4, s1 + s2 + s3 + s4
+        
+    elif action == 0: # UP
+        c1, s1 = get_left_slide(board_tuple[0::4])
+        c2, s2 = get_left_slide(board_tuple[1::4])
+        c3, s3 = get_left_slide(board_tuple[2::4])
+        c4, s4 = get_left_slide(board_tuple[3::4])
+        return rebuild_from_cols(c1, c2, c3, c4), s1 + s2 + s3 + s4
+        
+    elif action == 1: # DOWN
+        c1, s1 = get_left_slide(board_tuple[0::4][::-1]); c1 = c1[::-1]
+        c2, s2 = get_left_slide(board_tuple[1::4][::-1]); c2 = c2[::-1]
+        c3, s3 = get_left_slide(board_tuple[2::4][::-1]); c3 = c3[::-1]
+        c4, s4 = get_left_slide(board_tuple[3::4][::-1]); c4 = c4[::-1]
+        return rebuild_from_cols(c1, c2, c3, c4), s1 + s2 + s3 + s4
