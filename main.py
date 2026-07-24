@@ -2,7 +2,7 @@ import random
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from utils.game_utils import simulate_fast_move
+from utils.game_utils import simulate_fast_move, board_to_log2, tuple_to_index
 from envs.FastSGAI_2048 import FastSGAI_2048
 
 ALPHA = 0.15
@@ -26,21 +26,29 @@ def get_rotations_and_flips(tuple_indices):
             sym_tuples.append(tuple(transformed))
     return list(set(sym_tuples))
 
-base_shapes = [(0, 1, 2, 3), (0, 1, 4, 5)]  # Line shape & 2x2 Square shape
+base_shapes = [
+    (0, 1, 2, 3),          # 4-line
+    (0, 1, 4, 5),          # 2×2 square
+    (0, 1, 2, 4, 5, 6),    # 2×3 rectangle
+    (0, 1, 2, 4, 8, 12),   # L-shapes
+]
+
 NTUPLE_GROUPS = []
 for base in base_shapes:
     syms = get_rotations_and_flips(base)
-    shared_dict = {}  # One dictionary for all 8 orientations
-    NTUPLE_GROUPS.append((shared_dict, syms))
+    size = 16777216 if len(base) == 6 else 65536
+    shared_array = np.zeros(size, dtype=np.float32)
+    NTUPLE_GROUPS.append((shared_array, syms))
 
 TOTAL_TUPLE_EVALS = sum(len(syms) for _, syms in NTUPLE_GROUPS)
 
 def value_heuristic(board):  # updated value heuristic
     total_val = 0.0
-    for shared_dict, sym_indices_list in NTUPLE_GROUPS: # for dict, list of symmetric indices in zipped lists
+    for shared_array, sym_indices_list in NTUPLE_GROUPS: # for dict, list of symmetric indices in zipped lists
         for idxs in sym_indices_list:
             key = tuple(board[i] for i in idxs)
-            total_val += shared_dict.get(key, 0.0)
+            idx = tuple_to_index(key)
+            total_val += shared_array[idx]
     return total_val
 
 def play_greedy_move(board):  # 100% pure greedy policy
@@ -50,7 +58,8 @@ def play_greedy_move(board):  # 100% pure greedy policy
         afterstate, reward = simulate_fast_move(board, action)
         if afterstate != board:  # check for legal move (no -10 reward)
             # was maximizing afterstate value. had no incentive to merge
-            value = reward + value_heuristic(afterstate)  # include merge reward in value calculation
+            afterstate_log2 = board_to_log2(afterstate)
+            value = reward + value_heuristic(afterstate_log2)  # include merge reward in value calculation
             if value > best_score:
                 best_score = value
                 best_action = action
@@ -69,47 +78,49 @@ def e_greedy_select_move(board, epsilon=0.1): # update to only make legal moves
     else:
         return play_greedy_move(board)
 
-def update_value_function(board_before: tuple, board_after: tuple, reward: float, is_terminal: bool = False): # new corrected value function
+def update_value_function(board_before_log2: tuple, board_after_log2: tuple, reward: float, is_terminal: bool = False): # new corrected value function
     """TD(0) update using full state value V(s')"""
-    v_old = value_heuristic(board_before) 
-    v_next = 0.0 if is_terminal else value_heuristic(board_after) # correct value for entire board state
+    v_old = value_heuristic(board_before_log2) 
+    v_next = 0.0 if is_terminal else value_heuristic(board_after_log2) # correct value for entire board state
 
     td_error = reward + (GAMMA * v_next) - v_old
     delta_per_tuple = (ALPHA / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
     
-    for shared_dict, sym_indices_list in NTUPLE_GROUPS: # iterate over tuple indices and LUTs
+    for shared_array, sym_indices_list in NTUPLE_GROUPS: # iterate over tuple indices and LUTs
         for idxs in sym_indices_list:
-            key = tuple(board_before[i] for i in idxs)
-            shared_dict[key] = shared_dict.get(key, 0.0) + delta_per_tuple 
+            key = tuple(board_before_log2[i] for i in idxs)
+            idx = tuple_to_index(key)
+            shared_array[idx] += delta_per_tuple
 
 def main():
     env = FastSGAI_2048()
     obs, _ = env.reset()
-    prev_afterstate = None
+    prev_afterstate_log2 = None
     scores = []
     try:
         for episode in range(2_000):
             if episode % 100 == 0:
                 print(f"Episode {episode}")
             while not env.game_over:
-                board_before = env.board_tuple
-                action = e_greedy_select_move(board_before, epsilon=0.1)
+                board_before_log2 = board_to_log2(env.board_tuple)
+                action = e_greedy_select_move(env.board_tuple, epsilon=0.1)
 
                 # take action to produce current afterstate and immediate reward
-                curr_afterstate, reward = simulate_fast_move(board_before, action)
+                curr_afterstate, reward = simulate_fast_move(env.board_tuple, action)
+                curr_afterstate_log2 = board_to_log2(curr_afterstate)
                 
                 # update using afterstate
-                if prev_afterstate is not None:
-                    update_value_function(prev_afterstate, curr_afterstate, reward, is_terminal=False)
+                if prev_afterstate_log2 is not None:
+                    update_value_function(prev_afterstate_log2, curr_afterstate_log2, reward, is_terminal=False)
                 # this spawns a stochastic tile
                 env.step(action)
 
                 # cache current afterstate for the next iteration
-                prev_afterstate = curr_afterstate
+                prev_afterstate_log2 = curr_afterstate_log2
 
             # terminal update for final afterstate before game over
-            if prev_afterstate is not None:
-                update_value_function(prev_afterstate, None, 0.0, is_terminal=True)
+            if prev_afterstate_log2 is not None:
+                update_value_function(prev_afterstate_log2, None, 0.0, is_terminal=True)
 
             scores.append(env.total_score)
             env.reset()

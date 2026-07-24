@@ -33,3 +33,12 @@ def simulate_fast_move(board_tuple, action):
         c3, s3 = get_left_slide(board_tuple[2::4][::-1]); c3 = c3[::-1]
         c4, s4 = get_left_slide(board_tuple[3::4][::-1]); c4 = c4[::-1]
         return rebuild_from_cols(c1, c2, c3, c4), s1 + s2 + s3 + s4
+
+def board_to_log2(board):
+    return tuple(0 if x == 0 else x.bit_length() - 1 for x in board)
+
+def tuple_to_index(t):
+    if len(t) == 6:
+        return (t[0] << 20) | (t[1] << 16) | (t[2] << 12) | (t[3] << 8) | (t[4] << 4) | t[5]
+    else:  # 4-tuple
+        return (t[0] << 12) | (t[1] << 8) | (t[2] << 4) | t[3]
