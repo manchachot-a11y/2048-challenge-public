@@ -5,6 +5,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import multiprocessing as mp
 import ctypes
+import json
 try:
     from torch.utils.tensorboard import SummaryWriter
     HAS_TENSORBOARD = True
@@ -12,16 +13,16 @@ except ImportError:
     HAS_TENSORBOARD = False
 from utils.game_utils import simulate_fast_move, board_to_log2
 from envs.FastSGAI_2048 import FastSGAI_2048
-from constants import base_4_shapes, base_6_shapes
+from constants import base_6_shapes
 
 # hyperparams
 EPS_START = 0.05
 EPS_END = 0.001
-EPS_DECAY_EPISODES = 20000
+EPS_DECAY_EPISODES = 500000
 
 ALPHA_START = 0.1
 ALPHA_END = 0.005
-ALPHA_DECAY_EPISODES = 20000
+ALPHA_DECAY_EPISODES = 500000
 
 SAVE_INTERVAL = 1000        # set to 0 to disable
 
@@ -46,64 +47,56 @@ def get_rotations_and_flips(tuple_indices):
             sym_tuples.append(tuple(transformed))
     return list(set(sym_tuples))
 
-all_4_patterns = []
-for base in base_4_shapes:
-    all_4_patterns.extend(get_rotations_and_flips(base))
-
 all_6_patterns = []
 for base in base_6_shapes:
     all_6_patterns.extend(get_rotations_and_flips(base))
 
-PATTERNS_4 = np.array(all_4_patterns, dtype=np.int32)
 PATTERNS_6 = np.array(all_6_patterns, dtype=np.int32)
 
 # create shared memory arrays in RAM
-shared_t4 = mp.RawArray(ctypes.c_float, 65536)
-shared_s1 = mp.RawArray(ctypes.c_float, 16777216)
-shared_s2 = mp.RawArray(ctypes.c_float, 16777216)
+shared_s1 = mp.RawArray(ctypes.c_double, 4 * 16777216)
+shared_s2 = mp.RawArray(ctypes.c_double, 4 * 16777216)
 # wrap as np arrays
-TABLE_4 = np.frombuffer(shared_t4, dtype=np.float32)
-TABLE_6_STAGE_1 = np.frombuffer(shared_s1, dtype=np.float32)
-TABLE_6_STAGE_2 = np.frombuffer(shared_s2, dtype=np.float32)
+TABLE_6_STAGE_1 = np.frombuffer(shared_s1, dtype=np.float64)
+TABLE_6_STAGE_2 = np.frombuffer(shared_s2, dtype=np.float64)
 # worker init function
-worker_t4 = None
 worker_s1 = None
 worker_s2 = None
 
-def init_worker(sh_t4, sh_s1, sh_s2):
-    global worker_t4, worker_s1, worker_s2
-    worker_t4 = np.frombuffer(sh_t4, dtype=np.float32)
-    worker_s1 = np.frombuffer(sh_s1, dtype=np.float32)
-    worker_s2 = np.frombuffer(sh_s2, dtype=np.float32)
+def init_worker(sh_s1, sh_s2):
+    global worker_s1, worker_s2
+    worker_s1 = np.frombuffer(sh_s1, dtype=np.float64)
+    worker_s2 = np.frombuffer(sh_s2, dtype=np.float64)
 
-TOTAL_TUPLE_EVALS = len(PATTERNS_4) + len(PATTERNS_6)
+TOTAL_TUPLE_EVALS = len(PATTERNS_6)
+
+SHAPE_OFFSETS = np.zeros(TOTAL_TUPLE_EVALS, dtype=np.int32)
+for i in range(TOTAL_TUPLE_EVALS):
+    SHAPE_OFFSETS[i] = (i // 8) * 16777216
 
 def save_model(filepath=MODEL_FILE):
-    """Saves MS-TD tables to a compressed NumPy file."""
-    np.savez_compressed(
-        filepath, 
-        table4=np.array(TABLE_4), 
-        table6_s1=np.array(TABLE_6_STAGE_1), 
-        table6_s2=np.array(TABLE_6_STAGE_2)
-    )
-    print(f"MS-TD model weights saved to {filepath}")
+    """Saves tables to a compressed numpy file."""
+    t1 = worker_s1 if worker_s1 is not None else TABLE_6_STAGE_1
+    t2 = worker_s2 if worker_s2 is not None else TABLE_6_STAGE_2
+    if t1 is not None and t2 is not None:
+        np.savez_compressed(filepath, table6_s1=t1, table6_s2=t2)
+        print(f"MS-TD model weights saved to {filepath}")
 
-
-def load_model(filepath=MODEL_FILE):  # load into shared memory, not local arrays
-    """Loads MS-TD tables from file. fully backwards compatible"""
-    global TABLE_4, TABLE_6_STAGE_1, TABLE_6_STAGE_2
+def load_model(filepath=MODEL_FILE):
+    """Loads tables from file. fully backwards compatible"""
+    global TABLE_6_STAGE_1, TABLE_6_STAGE_2
     if os.path.exists(filepath):
-        with np.load(filepath) as data:
-            TABLE_4[:] = data["table4"]
-            if "table6_s1" in data:
-                TABLE_6_STAGE_1[:] = data["table6_s1"]
-                TABLE_6_STAGE_2[:] = data["table6_s2"]
+        try:
+            data = np.load(filepath, allow_pickle=True)
+            t1 = data["table6_s1"][()] if data["table6_s1"].shape == () else data["table6_s1"]
+            t2 = data["table6_s2"][()] if data["table6_s2"].shape == () else data["table6_s2"]
+            if len(t1) == 4 * 16777216:
+                TABLE_6_STAGE_1[:] = t1
+                TABLE_6_STAGE_2[:] = t2
                 print(f"Loaded mstd from {filepath}")
-            elif "table6" in data:
-                TABLE_6_STAGE_1[:] = data["table6"]
-                TABLE_6_STAGE_2[:] = data["table6"]
-                print(f"converted to mstd from {filepath}")
-        return True
+                return True
+        except Exception as e:
+            print(f"Failed to load: {e}")
     print(f"No existing weights found at {filepath}")
     return False
 
@@ -112,19 +105,15 @@ def get_stage(board_tuple: tuple) -> int:
     return 1 # hardcode to 1 for now
 
 def value_heuristic_worker(board_log2, stage: int = 1): # vectorized heuristic
-    t4 = board_log2[PATTERNS_4]
-    idx4 = (t4[:, 0] << 12) | (t4[:, 1] << 8) | (t4[:, 2] << 4) | t4[:, 3]
-    val4 = worker_t4[idx4].sum()
     # select table for active stage (Stage 1 or Stage 2)
     active_table6 = worker_s2 if stage == 2 else worker_s1
 
     t6 = board_log2[PATTERNS_6]
     idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
+    idx6 += SHAPE_OFFSETS
     val6 = active_table6[idx6].sum()
 
-    # high tile bonus
-    #tile_bonus = float(np.sum(board_log2 ** 2)) * 0.1
-    return float(val4 + val6)
+    return float(val6)
 
 def play_greedy_move(board):  # 100% pure greedy policy
     best_score = -float('inf')
@@ -167,17 +156,13 @@ def update_value_function_worker(board_before_log2, board_after_log2, reward: fl
         v_next = value_heuristic_worker(board_after_log2, stage=stage_after)
 
     td_error = reward + (GAMMA * v_next) - v_old
-    delta = (alpha / TOTAL_TUPLE_EVALS) * td_error # calculate gradient updates
-
-    # update 4-tuples
-    t4 = board_before_log2[PATTERNS_4]
-    idx4 = (t4[:, 0] << 12) | (t4[:, 1] << 8) | (t4[:, 2] << 4) | t4[:, 3]
-    np.add.at(worker_t4, idx4, delta)
+    delta = (alpha / 32) * td_error # calculate gradient updates
 
     # update 6-tuples only for active stage
     active_table6 = worker_s2 if stage_before == 2 else worker_s1
     t6 = board_before_log2[PATTERNS_6]
     idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
+    idx6 += SHAPE_OFFSETS
     np.add.at(active_table6, idx6, delta)
 
 
@@ -203,14 +188,9 @@ def expectimax_chance_node(afterstate_raw: tuple, depth: int) -> float:
         board_4[idx] = 4
         board_4_tuple = tuple(board_4)
 
-        # if we reached max depth, evalueate leaf nodes with n-tuple
-        if depth == 1:
-            val_2 = value_heuristic_worker(board_to_log2(board_2_tuple))
-            val_4 = value_heuristic_worker(board_to_log2(board_4_tuple))
-        else:
-            # otherwise recurse deeper into next player turn (MAX node)
-            val_2 = expectimax_max_node(board_2_tuple, depth - 1)
-            val_4 = expectimax_max_node(board_4_tuple, depth - 1)
+        # evaluate next player turn (MAX node)
+        val_2 = expectimax_max_node(board_2_tuple, depth)
+        val_4 = expectimax_max_node(board_4_tuple, depth)
 
         # add weigthed probability
         total_expected_value += (0.9 * val_2 + 0.1 * val_4) / num_empty
@@ -238,7 +218,7 @@ def expectimax_max_node(raw_board: tuple, depth: int) -> float:
     return best_value if has_legal_move else 0.0
 
 def play_expectimax_move(raw_board: tuple, depth: int = 2) -> int:
-    """Selects the optimal action using N-ply Expectimax Search"""
+    """Selects the optimal action using N-ply expectimax Search"""
     best_score = -float('inf')
     best_action = 0
 
@@ -260,10 +240,10 @@ def play_expectimax_move(raw_board: tuple, depth: int = 2) -> int:
 
 def train_with_expectimax(num_episodes: int = 100, depth: int = 2, alpha: float=0.05):
     """
-    Plays episodes using Expectimax search for action selection 
+    Plays episodes using expectimax search for action selection 
     and updates the N-Tuple value functions online during search.
     """
-    print(f"Starting Expectimax Training")
+    print(f"Starting expectimax Training")
     
     env = FastSGAI_2048()
     scores = []
@@ -326,11 +306,10 @@ def worker_train_batch(args):
     """
     worker task: plays a bunch of episodes independently and returns updated local tables and episode scores.
     """
-    worker_id, num_episodes, start_ep, total_episodes = args
+    worker_id, num_episodes, start_ep, total_episodes, log_queue = args
     env = FastSGAI_2048()
     local_scores = []
-
-    writer = SummaryWriter("runs/2048_mstd_single_stage") if (worker_id == 0 and HAS_TENSORBOARD) else None
+    best_local_score = 0
 
     num_workers_est = total_episodes // num_episodes
     eps_decay_local = EPS_DECAY_EPISODES // num_workers_est
@@ -347,15 +326,10 @@ def worker_train_batch(args):
 
         if worker_id == 0:
             recent_avg = np.mean(local_scores[-100:]) if len(local_scores) >= 100 else (np.mean(local_scores) if local_scores else 0)
-            if writer:
-                writer.add_scalar("Score/Episode", env.total_score if local_scores else 0, current_ep)
-                writer.add_scalar("Score/Recent_Avg_100", recent_avg, current_ep)
-                writer.add_scalar("Hyperparameters/Epsilon", epsilon, current_ep)
-                writer.add_scalar("Hyperparameters/Alpha", alpha, current_ep)
             if ep % 100 == 0:
-                print(f"Worker 0 | Episode {current_ep:5d}/{total_episodes} | Recent Avg: {recent_avg:7.1f} | eps: {epsilon:.4f}")
-                if writer:
-                    writer.flush()
+                print(f"Worker 0 | Episode {current_ep:5d}/{total_episodes} | Recent Avg: {recent_avg:7.1f} | eps: {epsilon:.4f}", flush=True)
+                if log_queue is not None:
+                    log_queue.put({"ep": current_ep, "avg_score": recent_avg, "eps": epsilon, "alpha": alpha, "score": env.total_score if local_scores else 0, "max_tile": max(env.board_tuple) if env.game_over else 0})
 
         # Periodic Checkpoint Saving
         if worker_id == 0 and ep > 0 and SAVE_INTERVAL > 0 and ep % SAVE_INTERVAL == 0:
@@ -365,6 +339,7 @@ def worker_train_batch(args):
         prev_log2 = None
         prev_raw = None
         prev_reward = 0.0
+        current_episode_boards = [env.board_tuple]
 
         while not env.game_over:
             raw_board = env.board_tuple
@@ -381,6 +356,7 @@ def worker_train_batch(args):
                 )
 
             env.step(action)
+            current_episode_boards.append(env.board_tuple)
             prev_log2 = curr_log2
             prev_raw = curr_raw
             prev_reward = reward
@@ -394,11 +370,11 @@ def worker_train_batch(args):
             )
 
         local_scores.append(env.total_score)
-        if worker_id == 0 and writer:
-            writer.add_scalar("Max_Tile/Episode", max(env.board_tuple), current_ep)
-
-    if worker_id == 0 and writer:
-        writer.close()
+        
+        if env.total_score > best_local_score:
+            best_local_score = env.total_score
+            if log_queue is not None:
+                log_queue.put({"type": "best_game", "score": env.total_score, "boards": current_episode_boards})
 
     return local_scores
 
@@ -406,20 +382,59 @@ def worker_train_batch(args):
 
 def main():
     load_model()
-    num_workers = mp.cpu_count() # automatically use all available cpu cores
-    total_episodes = 1_000_000
-    episodes_per_worker = total_episodes // num_workers
+    num_workers_est = min(32, mp.cpu_count()) # automatically use all available cpu cores
+    total_episodes = 6_000_000
+    num_episodes = total_episodes // num_workers_est
     all_scores = []
+    
+    m = mp.Manager()
+    log_queue = m.Queue()
+    args_list = [(i, num_episodes, i * num_episodes, total_episodes, log_queue) for i in range(num_workers_est)]
+    
+    writer = None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        writer = SummaryWriter("runs/2048_mstd_int64")
+    except ImportError:
+        print("TensorBoard not available.")
 
     print("Starting parallel training")
-    print(f"Total Episodes: {total_episodes:,} across {num_workers} CPU workers ({episodes_per_worker:,} episodes each)\n")
+    print(f"Total Episodes: {total_episodes:,} across {num_workers_est} CPU workers ({num_episodes:,} episodes each)\n")
 
-    tasks = [(i, episodes_per_worker, i* episodes_per_worker, total_episodes)
-            for i in range(num_workers)]
 
     try:
-        with mp.Pool(num_workers, initializer=init_worker, initargs=(shared_t4, shared_s1, shared_s2)) as pool:
-            results = pool.map(worker_train_batch, tasks)
+        with mp.Pool(num_workers_est, initializer=init_worker, initargs=(shared_s1, shared_s2)) as pool:
+            result_async = pool.map_async(worker_train_batch, args_list)
+            global_best_score = 0
+            
+            while not result_async.ready():
+                while not log_queue.empty():
+                    data = log_queue.get()
+                    if data.get("type") == "best_game":
+                        if data["score"] > global_best_score:
+                            global_best_score = data["score"]
+                            with open("best_game_sequence.json", "w") as f:
+                                json.dump({"score": data["score"], "boards": data["boards"]}, f)
+                    elif writer:
+                        writer.add_scalar("Score/Episode", data.get("score", 0), data["ep"])
+                        writer.add_scalar("Score/Recent_Avg_100", data["avg_score"], data["ep"])
+                        writer.add_scalar("Hyperparameters/Epsilon", data["eps"], data["ep"])
+                        writer.add_scalar("Hyperparameters/Alpha", data["alpha"], data["ep"])
+                        if data.get("max_tile", 0) > 0:
+                            writer.add_scalar("Max_Tile/Episode", data["max_tile"], data["ep"])
+                result_async.wait(0.1)
+                
+            while not log_queue.empty():
+                data = log_queue.get()
+                if data.get("type") == "best_game":
+                    if data["score"] > global_best_score:
+                        global_best_score = data["score"]
+                        with open("best_game_sequence.json", "w") as f:
+                            json.dump({"score": data["score"], "boards": data["boards"]}, f)
+                elif writer:
+                    writer.add_scalar("Score/Recent_Avg_100", data["avg_score"], data["ep"])
+                    
+            results = result_async.get()
 
         # average scores across workers and combine into one graph
         results_array = np.array([res for res in results if isinstance(res, list)])
@@ -440,6 +455,8 @@ def main():
 
     finally:
         save_model()
+        if writer:
+            writer.close()
         if 'all_scores' in locals() and all_scores:
             x = range(len(all_scores))
             y = np.array(all_scores)

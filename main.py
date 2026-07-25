@@ -47,18 +47,18 @@ TABLE_6_STAGE_2 = np.zeros(16777216, dtype=np.float32)
 TOTAL_TUPLE_EVALS = len(PATTERNS_4) + len(PATTERNS_6)
 
 def save_model(filepath=MODEL_FILE):
-    """Saves MS-TD tables to a compressed NumPy file."""
+    """Saves tables to a compressed numpy file."""
     np.savez_compressed(
         filepath, 
         table4=TABLE_4, 
         table6_s1=TABLE_6_STAGE_1, 
         table6_s2=TABLE_6_STAGE_2
     )
-    print(f"MS-TD model weights saved to {filepath}")
+    print(f"model weights saved to {filepath}")
 
 
 def load_model(filepath=MODEL_FILE):
-    """Loads MS-TD tables from file. fully backwards compatible"""
+    """loads tables from file. fully backwards compatible"""
     global TABLE_4, TABLE_6_STAGE_1, TABLE_6_STAGE_2
     if os.path.exists(filepath):
         with np.load(filepath) as data:
