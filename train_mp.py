@@ -79,8 +79,10 @@ def save_model(filepath=MODEL_FILE):
     t1 = worker_s1 if worker_s1 is not None else TABLE_6_STAGE_1
     t2 = worker_s2 if worker_s2 is not None else TABLE_6_STAGE_2
     if t1 is not None and t2 is not None:
-        np.savez_compressed(filepath, table6_s1=t1, table6_s2=t2)
-        print(f"MS-TD model weights saved to {filepath}")
+        temp_filepath = filepath + ".tmp.npz"
+        np.savez_compressed(temp_filepath, table6_s1=t1, table6_s2=t2)
+        os.replace(temp_filepath, filepath)
+        print(f"MS-TD model weights safely saved to {filepath}")
 
 def load_model(filepath=MODEL_FILE):
     """Loads tables from file. fully backwards compatible"""
@@ -450,6 +452,11 @@ def main():
         else:
             all_scores = []
 
+    except KeyboardInterrupt:
+        print("KeyboardInterrupt detected")
+        pool.terminate()
+        pool.join()
+        
     except Exception as e:
         print(e)
 
