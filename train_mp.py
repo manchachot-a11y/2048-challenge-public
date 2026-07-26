@@ -453,7 +453,7 @@ def main():
             all_scores = []
 
     except KeyboardInterrupt:
-        print("KeyboardInterrupt detected")
+        print("\n[Ctrl+C detected] Gracefully shutting down workers and saving model...")
         pool.terminate()
         pool.join()
         
