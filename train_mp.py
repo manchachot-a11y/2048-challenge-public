@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import multiprocessing as mp
 import ctypes
 import json
+import collections
 try:
     from torch.utils.tensorboard import SummaryWriter
     HAS_TENSORBOARD = True
@@ -18,16 +19,16 @@ from constants import base_6_shapes
 # hyperparams
 EPS_START = 0.05
 EPS_END = 0.001
-EPS_DECAY_EPISODES = 500000
+EPS_DECAY_EPISODES = 1
 
-ALPHA_START = 0.1
-ALPHA_END = 0.005
-ALPHA_DECAY_EPISODES = 500000
+ALPHA_START = 0.005
+ALPHA_END = 0.0005
+ALPHA_DECAY_EPISODES = 1
 
 SAVE_INTERVAL = 1000        # set to 0 to disable
 
 GAMMA = 1.0
-MODEL_FILE = "multiprocessing-1m-corrected.npz"
+MODEL_FILE = "models/2048_ntuple_weights.npz"
 
 def get_rotations_and_flips(tuple_indices):
     def idx_to_rc(i): return(i // 4, i % 4)
@@ -94,7 +95,11 @@ def load_model(filepath=MODEL_FILE):
             t2 = data["table6_s2"][()] if data["table6_s2"].shape == () else data["table6_s2"]
             if len(t1) == 4 * 16777216:
                 TABLE_6_STAGE_1[:] = t1
-                TABLE_6_STAGE_2[:] = t2
+                if not np.any(t2):
+                    print("Initializing Stage 2 with Stage 1 weights.")
+                    TABLE_6_STAGE_2[:] = t1
+                else:
+                    TABLE_6_STAGE_2[:] = t2
                 print(f"Loaded mstd from {filepath}")
                 return True
         except Exception as e:
@@ -104,7 +109,9 @@ def load_model(filepath=MODEL_FILE):
 
 def get_stage(board_tuple: tuple) -> int:
     """returns 1 or 2"""
-    return 1 # hardcode to 1 for now
+    if max(board_tuple) >= 4096:
+        return 2
+    return 1
 
 def value_heuristic_worker(board_log2, stage: int = 1): # vectorized heuristic
     # select table for active stage (Stage 1 or Stage 2)
@@ -149,6 +156,8 @@ def e_greedy_select_move_worker(board, epsilon=0.1): # update to only make legal
 def update_value_function_worker(board_before_log2, board_after_log2, reward: float, raw_before: tuple, raw_after: tuple, is_terminal: bool = False, alpha: float = ALPHA_END): # devious function header holy
     """TD(0) update using full state value V(s')"""
     stage_before = get_stage(raw_before)
+    if stage_before == 1:
+        return
     v_old = value_heuristic_worker(board_before_log2, stage_before)
 
     if is_terminal:
@@ -312,6 +321,7 @@ def worker_train_batch(args):
     env = FastSGAI_2048()
     local_scores = []
     best_local_score = 0
+    carousel_pool = collections.deque(maxlen=2000)
 
     num_workers_est = total_episodes // num_episodes
     eps_decay_local = EPS_DECAY_EPISODES // num_workers_est
@@ -338,6 +348,22 @@ def worker_train_batch(args):
             save_model()
 
         env.reset()
+        # start in stage 2 50% of the time
+        if random.random() < 0.5: 
+            board_list = list(env.board_tuple)
+            empty_spots = [i for i in range(16) if board_list[i] == 0]
+
+            if empty_spots:
+                if random.random() < 0.5:
+                    start_tile = 4096
+                    env.total_score += 30000
+                else:
+                    start_tile = 8192
+                    env.total_score += 90000
+
+                board_list[random.choice(empty_spots)] = start_tile
+                env.board_tuple = tuple(board_list)
+
         prev_log2 = None
         prev_raw = None
         prev_reward = 0.0
@@ -396,7 +422,7 @@ def main():
     writer = None
     try:
         from torch.utils.tensorboard import SummaryWriter
-        writer = SummaryWriter("runs/2048_mstd_int64")
+        writer = SummaryWriter("runs/2048_mstd")
     except ImportError:
         print("TensorBoard not available.")
 
