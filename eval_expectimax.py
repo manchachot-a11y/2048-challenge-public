@@ -50,4 +50,4 @@ def evaluate_model(num_games=10, depth=3):
     print(f"Max Tile Reached: {np.max(max_tiles)}")
 
 if __name__ == "__main__":
-    evaluate_model(num_games=10, depth=3)
+    evaluate_model(num_games=10, depth=1)
