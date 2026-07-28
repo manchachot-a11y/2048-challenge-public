@@ -16,13 +16,13 @@ from envs.FastSGAI_2048 import FastSGAI_2048
 from constants import base_6_shapes
 
 # hyperparams
-EPS_START = 0.001
+EPS_START = 0.05
 EPS_END = 0.001
-EPS_DECAY_EPISODES = 500000
+EPS_DECAY_EPISODES = 1000000
 
-ALPHA_START = 0.005
+ALPHA_START = 0.05
 ALPHA_END = 0.0005
-ALPHA_DECAY_EPISODES = 500000
+ALPHA_DECAY_EPISODES = 1000000
 
 SAVE_INTERVAL = 1000        # set to 0 to disable
 
@@ -63,7 +63,10 @@ TABLE_6_STAGE_2 = np.frombuffer(shared_s2, dtype=np.float64)
 worker_s1 = None
 worker_s2 = None
 
+import signal
+
 def init_worker(sh_s1, sh_s2):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     global worker_s1, worker_s2
     worker_s1 = np.frombuffer(sh_s1, dtype=np.float64)
     worker_s2 = np.frombuffer(sh_s2, dtype=np.float64)
@@ -94,7 +97,11 @@ def load_model(filepath=MODEL_FILE):
             t2 = data["table6_s2"][()] if data["table6_s2"].shape == () else data["table6_s2"]
             if len(t1) == 4 * 16777216:
                 TABLE_6_STAGE_1[:] = t1
-                TABLE_6_STAGE_2[:] = t2
+                if not np.any(t2):
+                    print("Initializing Stage 2 with Stage 1 weights.")
+                    TABLE_6_STAGE_2[:] = t1
+                else:
+                    TABLE_6_STAGE_2[:] = t2
                 print(f"Loaded mstd from {filepath}")
                 return True
         except Exception as e:
@@ -103,8 +110,10 @@ def load_model(filepath=MODEL_FILE):
     return False
 
 def get_stage(board_tuple: tuple) -> int:
-    """returns 1 or 2"""
-    return 1 # hardcode to 1 for now
+    """Returns 2 if the board has a 4096 tile or higher, else 1."""
+    if max(board_tuple) >= 4096:
+        return 2
+    return 1
 
 def value_heuristic_worker(board_log2, stage: int = 1): # vectorized heuristic
     # select table for active stage (Stage 1 or Stage 2)
@@ -146,9 +155,11 @@ def e_greedy_select_move_worker(board, epsilon=0.1): # update to only make legal
     else:
         return play_greedy_move(board)
 
-def update_value_function_worker(board_before_log2, board_after_log2, reward: float, raw_before: tuple, raw_after: tuple, is_terminal: bool = False, alpha: float = ALPHA_END): # devious function header holy
+def update_value_function_worker(board_before_log2, board_after_log2, reward: float, raw_before: tuple, raw_after: tuple, is_terminal: bool = False, alpha: float = ALPHA_END):
     """TD(0) update using full state value V(s')"""
     stage_before = get_stage(raw_before)
+    if stage_before == 1:
+        return # FREEZE STAGE 1 weights
     v_old = value_heuristic_worker(board_before_log2, stage_before)
 
     if is_terminal:
@@ -210,7 +221,8 @@ def expectimax_max_node(raw_board: tuple, depth: int) -> float:
             has_legal_move = True
 
             if depth == 1:
-                value = reward + value_heuristic_worker(board_to_log2(afterstate_raw))
+                after_stage = get_stage(afterstate_raw)
+                value = reward + value_heuristic_worker(board_to_log2(afterstate_raw), stage=after_stage)
             else:
                 value = reward + expectimax_chance_node(afterstate_raw, depth - 1)
 
@@ -229,7 +241,8 @@ def play_expectimax_move(raw_board: tuple, depth: int = 2) -> int:
 
         if afterstate_raw != raw_board:
             if depth == 1:
-                value = reward + value_heuristic_worker(board_to_log2(afterstate_raw))
+                after_stage = get_stage(afterstate_raw)
+                value = reward + value_heuristic_worker(board_to_log2(afterstate_raw), stage=after_stage)
             else:
                 value = reward + expectimax_chance_node(afterstate_raw, depth)
 
@@ -316,6 +329,17 @@ def worker_train_batch(args):
     num_workers_est = total_episodes // num_episodes
     eps_decay_local = EPS_DECAY_EPISODES // num_workers_est
     alpha_decay_local = ALPHA_DECAY_EPISODES // num_workers_est
+    
+    carousel_pool = []
+    pool_target = 100000 // num_workers_est
+    pool_file = f"carousel_pool_{worker_id}.json"
+    if os.path.exists(pool_file):
+        try:
+            with open(pool_file, "r") as f:
+                loaded = json.load(f)
+                carousel_pool = [(tuple(b), s) for b, s in loaded]
+        except Exception:
+            pass
 
     for ep in range(num_episodes):
         current_ep = start_ep + ep
@@ -329,15 +353,23 @@ def worker_train_batch(args):
         if worker_id == 0:
             recent_avg = np.mean(local_scores[-100:]) if len(local_scores) >= 100 else (np.mean(local_scores) if local_scores else 0)
             if ep % 100 == 0:
-                print(f"Worker 0 | Episode {current_ep:5d}/{total_episodes} | Recent Avg: {recent_avg:7.1f} | eps: {epsilon:.4f}", flush=True)
+                print(f"Worker 0 | Episode {current_ep:5d}/{total_episodes} | Recent Avg: {recent_avg:7.1f} | eps: {epsilon:.4f} | Pool: {len(carousel_pool) * num_workers_est}/100000", flush=True)
                 if log_queue is not None:
                     log_queue.put({"ep": current_ep, "avg_score": recent_avg, "eps": epsilon, "alpha": alpha, "score": env.total_score if local_scores else 0, "max_tile": max(env.board_tuple) if env.game_over else 0})
 
         # Periodic Checkpoint Saving
-        if worker_id == 0 and ep > 0 and SAVE_INTERVAL > 0 and ep % SAVE_INTERVAL == 0:
-            save_model()
+        if ep > 0 and SAVE_INTERVAL > 0 and ep % SAVE_INTERVAL == 0:
+            if worker_id == 0:
+                save_model()
+            with open(pool_file, "w") as f:
+                json.dump(carousel_pool, f)
 
         env.reset()
+        
+        # Start from pool if we have enough boards (simulates offline generation)
+        if len(carousel_pool) >= pool_target:
+            env.board_tuple, env.total_score = random.choice(carousel_pool)
+            
         prev_log2 = None
         prev_raw = None
         prev_reward = 0.0
@@ -362,6 +394,11 @@ def worker_train_batch(args):
             prev_log2 = curr_log2
             prev_raw = curr_raw
             prev_reward = reward
+            
+            curr_max = max(env.board_tuple)
+            prev_max = max(raw_board) if raw_board else curr_max
+            if curr_max >= 4096 and curr_max > prev_max and len(carousel_pool) < pool_target:
+                carousel_pool.append((env.board_tuple, env.total_score))
 
         # terminal update
         if prev_log2 is not None:
@@ -385,7 +422,7 @@ def worker_train_batch(args):
 def main():
     load_model()
     num_workers_est = min(32, mp.cpu_count()) # automatically use all available cpu cores
-    total_episodes = 6_000_000
+    total_episodes = 5_000_000
     num_episodes = total_episodes // num_workers_est
     all_scores = []
     
@@ -396,13 +433,15 @@ def main():
     writer = None
     try:
         from torch.utils.tensorboard import SummaryWriter
-        writer = SummaryWriter("runs/2048_mstd")
+        writer = SummaryWriter("runs/2048_mstd_epsilon")
     except ImportError:
         print("TensorBoard not available.")
 
     print("Starting parallel training")
     print(f"Total Episodes: {total_episodes:,} across {num_workers_est} CPU workers ({num_episodes:,} episodes each)\n")
 
+    history_x = []
+    history_y = []
 
     try:
         with mp.Pool(num_workers_est, initializer=init_worker, initargs=(shared_s1, shared_s2)) as pool:
@@ -424,6 +463,8 @@ def main():
                         writer.add_scalar("Hyperparameters/Alpha", data["alpha"], data["ep"])
                         if data.get("max_tile", 0) > 0:
                             writer.add_scalar("Max_Tile/Episode", data["max_tile"], data["ep"])
+                        history_x.append(data["ep"])
+                        history_y.append(data["avg_score"])
                 result_async.wait(0.1)
                 
             while not log_queue.empty():
@@ -435,6 +476,8 @@ def main():
                             json.dump({"score": data["score"], "boards": data["boards"]}, f)
                 elif writer:
                     writer.add_scalar("Score/Recent_Avg_100", data["avg_score"], data["ep"])
+                    history_x.append(data["ep"])
+                    history_y.append(data["avg_score"])
                     
             results = result_async.get()
 
@@ -464,25 +507,17 @@ def main():
         save_model()
         if writer:
             writer.close()
-        if 'all_scores' in locals() and all_scores:
-            x = range(len(all_scores))
-            y = np.array(all_scores)
-
-            window_size = 100
-
-            y_smooth = pd.Series(y).rolling(window=window_size, min_periods=1).mean()
+        
+        if history_x and history_y:
+            sorted_xy = sorted(zip(history_x, history_y))
+            x = [item[0] for item in sorted_xy]
+            y = [item[1] for item in sorted_xy]
+            
             plt.figure(figsize=(10, 6))
-            plt.plot(x, y, alpha=0.25, color="gray", label="Raw Score")
-            plt.plot(
-                x,
-                y_smooth,
-                color="red",
-                linewidth=2,
-                label=f"{window_size}-Episode Moving Avg",
-            )
-            plt.xlabel("Episode")
+            plt.plot(x, y, color="blue", linewidth=1, label="Recent 100-Episode Avg", alpha=0.8)
+            plt.xlabel("Global Episode")
             plt.ylabel("Score")
-            plt.title("Score vs. Episode")
+            plt.title("Score vs. Global Episode")
             plt.legend()
             plt.grid(True, linestyle="--", alpha=0.5)
             plt.show()
