@@ -1,4 +1,5 @@
 import random
+import threading
 import os
 import numpy as np
 import pandas as pd
@@ -11,9 +12,10 @@ try:
     HAS_TENSORBOARD = True
 except ImportError:
     HAS_TENSORBOARD = False
-from utils.game_utils import simulate_fast_move, board_to_log2
+from utils.game_utils import board_to_log2
 from envs.FastSGAI_2048 import FastSGAI_2048
-from constants import base_6_shapes
+from constants import base_6_shapes, PATTERNS_6, pattern_to_shape, NUM_WEIGHTS, NUM_STAGES
+from utils.numba_2048 import run_training_episodes
 
 # hyperparams
 LAMBDA = 0.5
@@ -21,38 +23,9 @@ GAMMA = 1.0
 
 SAVE_INTERVAL = 1000        # set to 0 to disable
 
-MODEL_FILE = "models/TC/2048_ntuple_weights_unoptimistic.npz"
-
-def get_rotations_and_flips(tuple_indices):
-    def idx_to_rc(i): return(i // 4, i % 4)
-    def rc_to_idx(row, col): return row * 4 + col
-    coords = [idx_to_rc(i) for i in tuple_indices]
-    sym_tuples = []
-    for rot in range(4):
-        for flip in [False, True]:
-            transformed = []
-            for row, col in coords:
-                if rot == 0: rot_r, rot_c = row, col            # 0
-                elif rot == 1: rot_r, rot_c = col, 3-row        # 90 clockwise
-                elif rot == 2: rot_r, rot_c, = 3-row, 3-col     # 180
-                elif rot == 3: rot_r, rot_c = 3-col, row        # 270 clockwise
-                if flip: rot_c = 3 - rot_c                  # horizontal reflection
-                transformed.append(rc_to_idx(rot_r, rot_c))
-            sym_tuples.append(tuple(transformed))
-    return list(set(sym_tuples))
-
-all_6_patterns = []
-pattern_to_shape = []  # tracks which base shape index each pattern belongs to
-for shape_idx, base in enumerate(base_6_shapes):
-    syms = get_rotations_and_flips(base)
-    for s in syms:
-        all_6_patterns.append(s)
-        pattern_to_shape.append(shape_idx)
-
-PATTERNS_6 = np.array(all_6_patterns, dtype=np.int32)
+MODEL_FILE = "models/compiled/2048_ntuple_weights0.npz"
 
 # create shared memory arrays in RAM — TCL needs 3 parallel arrays
-NUM_WEIGHTS = len(base_6_shapes) * 16777216
 shared_values = None
 shared_accum  = None
 shared_updvu  = None
@@ -69,38 +42,76 @@ def init_worker(sh_val, sh_acc, sh_upd):
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     global worker_values, worker_accum, worker_updvu
-    worker_values = np.frombuffer(sh_val, dtype=np.float64)
-    worker_accum  = np.frombuffer(sh_acc, dtype=np.float64)
-    worker_updvu  = np.frombuffer(sh_upd, dtype=np.float64)
+    
+    # reshape arrays into 2D [num_stages, NUM_WEIGHTS]
+    worker_values = np.frombuffer(sh_val, dtype=np.float64).reshape((NUM_STAGES, NUM_WEIGHTS))
+    worker_accum  = np.frombuffer(sh_acc, dtype=np.float64).reshape((NUM_STAGES, NUM_WEIGHTS))
+    worker_updvu  = np.frombuffer(sh_upd, dtype=np.float64).reshape((NUM_STAGES, NUM_WEIGHTS))
 
 TOTAL_TUPLE_EVALS = len(PATTERNS_6)
 SHAPE_OFFSETS = np.array([s * 16777216 for s in pattern_to_shape], dtype=np.int64)
 
-def save_model(filepath=MODEL_FILE):
-    """Saves TCL tables to a compressed numpy file."""
-    v = worker_values if worker_values is not None else TABLE_VALUES
-    a = worker_accum  if worker_accum  is not None else TABLE_ACCUM
-    u = worker_updvu  if worker_updvu  is not None else TABLE_UPDVU
-    if v is not None:
-        temp_filepath = filepath + ".tmp.npz"
-        np.savez(temp_filepath, values=v, accum=a, updvu=u)
-        os.replace(temp_filepath, filepath)
-        print(f"TCL model saved to {filepath}")
+_save_lock = threading.Lock()
 
+def save_model(filepath=MODEL_FILE, blocking_save=False):
+    """Saves TCL tables in a background thread to prevent blocking, 
+    with an option to block if shutting down."""
+    def _save_bg():
+        with _save_lock:
+            try:
+                # Always prefer the main process TABLE variables if available, 
+                # otherwise fallback to worker arrays.
+                v = TABLE_VALUES if TABLE_VALUES is not None else worker_values
+                a = TABLE_ACCUM if TABLE_ACCUM is not None else worker_accum
+                u = TABLE_UPDVU if TABLE_UPDVU is not None else worker_updvu
+                
+                if v is not None:
+                    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+                    temp_filepath = f"{filepath}.{os.getpid()}.tmp.npz"
+                    np.savez(temp_filepath, values=v, accum=a, updvu=u)
+                    os.replace(temp_filepath, filepath)
+                    print(f"\n[Disk I/O] TCL model successfully saved to {filepath}", flush=True)
+            except Exception as e:
+                print(f"\n[Disk I/O Error] Failed to save model: {e}", flush=True)
+
+    if blocking_save:
+        _save_bg()
+    else:
+        # Non-daemon thread so it finishes writing even if main code wraps up soon
+        t = threading.Thread(target=_save_bg, daemon=False)
+        t.start()
+        return t
 def load_model(filepath=MODEL_FILE):
     """Loads tables from file."""
     global TABLE_VALUES, TABLE_ACCUM, TABLE_UPDVU
     if os.path.exists(filepath):
         try:
             data = np.load(filepath, allow_pickle=True)
-            if "values" in data and len(data["values"]) == NUM_WEIGHTS:
-                TABLE_VALUES[:] = data["values"]
-                TABLE_ACCUM[:]  = data["accum"]
-                TABLE_UPDVU[:]  = data["updvu"]
-                print(f"Loaded TCL weights from {filepath}")
-                return True
-            else:
-                print(f"Shape mismatch. Starting fresh.")
+            if "values" in data:
+                vals = data["values"]
+                accs = data["accum"]
+                upds = data["updvu"]
+                if vals.shape == TABLE_VALUES.shape:
+                    TABLE_VALUES[:] = vals
+                    TABLE_ACCUM[:]  = accs
+                    TABLE_UPDVU[:]  = upds
+                    print(f"Loaded TCL weights from {filepath}")
+                    return True
+                elif vals.size == TABLE_VALUES.size:
+                    TABLE_VALUES[:] = vals.reshape(TABLE_VALUES.shape)
+                    TABLE_ACCUM[:]  = accs.reshape(TABLE_ACCUM.shape)
+                    TABLE_UPDVU[:]  = upds.reshape(TABLE_UPDVU.shape)
+                    print(f"Loaded TCL weights (reshaped) from {filepath}")
+                    return True
+                elif vals.size == NUM_WEIGHTS:
+                    for s in range(NUM_STAGES):
+                        TABLE_VALUES[s] = vals.flatten()
+                        TABLE_ACCUM[s]  = accs.flatten()
+                        TABLE_UPDVU[s]  = upds.flatten()
+                    print(f"Loaded legacy 1D TCL weights across all stages from {filepath}")
+                    return True
+                else:
+                    print(f"Shape mismatch ({vals.shape} vs {TABLE_VALUES.shape}). Starting fresh.")
         except Exception as e:
             print(f"Failed to load: {e}")
     print(f"No valid weights found at {filepath}")
@@ -112,166 +123,47 @@ def value_heuristic_worker(board_log2):
     idx6 += SHAPE_OFFSETS
     return float(worker_values[idx6].sum())
 
-def play_greedy_move(board):  # 100% pure greedy policy
-    best_score = -float('inf')
-    best_action = None
-    for action in [0, 1, 2, 3]:
-        afterstate, reward = simulate_fast_move(board, action)
-        if afterstate != board:  # check for legal move (no -10 reward)
-            # was maximizing afterstate value. had no incentive to merge
-            afterstate_log2 = board_to_log2(afterstate)
-            value = reward + value_heuristic_worker(afterstate_log2)  # include merge reward in value calculation
-            if value > best_score:
-                best_score = value
-                best_action = action
-    return best_action if best_action is not None else 0  # 0 is falsy, use is not None
-
-def e_greedy_select_move_worker(board, epsilon=0.1): # update to only make legal moves
-    legal_actions = []
-    for action in [0, 1, 2, 3]: # check all actions for legality
-        afterstate, _ = simulate_fast_move(board, action)
-        if afterstate != board: # if board changed after move
-            legal_actions.append(action)
-    if not legal_actions:
-        return 0
-    if random.random() < epsilon:
-        return random.choice(legal_actions)
-    else:
-        return play_greedy_move(board)
-
-
-def expectimax_chance_node(afterstate_raw: tuple, depth: int) -> float:
-    empty_indices = [i for i, val in enumerate(afterstate_raw) if val == 0]
-
-    # if no empty cells, game over
-    if not empty_indices:
-        return 0.0
-
-    total_expected_value = 0.0
-    num_empty = len(empty_indices)
-
-    # loop over every empty cell
-    for idx in empty_indices:
-        # try spawning a '2' tile
-        board_2 = list(afterstate_raw)
-        board_2[idx] = 2
-        board_2_tuple = tuple(board_2)
-
-        # try spawning a '4' tile
-        board_4 = list(afterstate_raw)
-        board_4[idx] = 4
-        board_4_tuple = tuple(board_4)
-
-        # evaluate next player turn (MAX node)
-        val_2 = expectimax_max_node(board_2_tuple, depth)
-        val_4 = expectimax_max_node(board_4_tuple, depth)
-
-        # add weigthed probability
-        total_expected_value += (0.9 * val_2 + 0.1 * val_4) / num_empty
-
-    return total_expected_value
-
-def expectimax_max_node(raw_board: tuple, depth: int) -> float:
-    """Finds maximum expected score across legal actions"""
-    best_value = -float('inf')
-    has_legal_move = False
-
-    for action in [0, 1, 2, 3]:
-        afterstate_raw, reward = simulate_fast_move(raw_board, action)
-        if afterstate_raw != raw_board:
-            has_legal_move = True
-
-            if depth == 1:
-                value = reward + value_heuristic_worker(board_to_log2(afterstate_raw))
-            else:
-                value = reward + expectimax_chance_node(afterstate_raw, depth - 1)
-
-            if value > best_value:
-                best_value = value
-
-    return best_value if has_legal_move else 0.0
-
-def play_expectimax_move(raw_board: tuple, depth: int = 2) -> int:
-    """Selects the optimal action using N-ply expectimax Search"""
-    best_score = -float('inf')
-    best_action = 0
-
-    for action in [0, 1, 2, 3]:
-        afterstate_raw, reward = simulate_fast_move(raw_board, action)
-
-        if afterstate_raw != raw_board:
-            if depth == 1:
-                value = reward + value_heuristic_worker(board_to_log2(afterstate_raw))
-            else:
-                value = reward + expectimax_chance_node(afterstate_raw, depth)
-
-            if value > best_score:
-                best_score = value
-                best_action = action
-
-    return best_action
-
 def worker_train_batch(args):
     """
-    Worker: plays episodes with greedy policy + TCL backward TD(lambda).
+    Worker: plays episodes with Numba JIT engine.
     """
     worker_id, num_episodes, start_ep, total_episodes, log_queue = args
-    env = FastSGAI_2048()
     local_scores = []
     best_local_score = 0
-    for ep in range(num_episodes):
-        current_ep = start_ep + ep
+    
+    chunk_size = 100
+    num_chunks = num_episodes // chunk_size
+    remainder = num_episodes % chunk_size
+    
+    for chunk in range(num_chunks + (1 if remainder else 0)):
+        eps_to_run = chunk_size if chunk < num_chunks else remainder
+        current_ep = start_ep + (chunk * chunk_size)
+        
+        # determine if we should use tc for this chunk
+        use_tc = (current_ep >= int(total_episodes * 0.9))
+        
+        # run the numba jit compiled trraining loop
+        scores, best_boards_64 = run_training_episodes(eps_to_run, worker_values, worker_accum, worker_updvu, LAMBDA, use_tc)
+        
+        local_scores.extend(scores.tolist())
+        
         if worker_id == 0:
             recent_avg = np.mean(local_scores[-100:]) if len(local_scores) >= 100 else (np.mean(local_scores) if local_scores else 0)
-            if ep % 100 == 0:
-                print(f"Worker 0 | Episode {current_ep:5d}/{total_episodes} | Recent Avg: {recent_avg:7.1f}", flush=True)
-                if log_queue is not None:
-                    log_queue.put({"ep": current_ep, "avg_score": recent_avg, "score": env.total_score if local_scores else 0, "max_tile": max(env.board_tuple) if env.game_over else 0})
-        # periodic cp saving
-        if worker_id == 0 and ep > 0 and SAVE_INTERVAL > 0 and ep % SAVE_INTERVAL == 0:
-            save_model()
-        # compute phase
-        use_tc = (ep >= int(num_episodes * 0.9))
-        env.reset()
-        history = []
-        while not env.game_over:
-            raw_board = env.board_tuple
-            action = play_greedy_move(raw_board)
-            curr_raw, reward = simulate_fast_move(raw_board, action)
-            curr_log2 = board_to_log2(curr_raw)
-            history.append((curr_log2, reward))
-            env.step(action)
-        # backward TD(lambda)
-        z = 0.0
-        r = 0.0
-        v = 0.0
-        for i in range(len(history) - 1, -1, -1):
-            z = r + (LAMBDA * z + (1 - LAMBDA) * v)
-            curr_log2, reward = history[i]
-            r = reward
-            t6 = curr_log2[PATTERNS_6]
-            idx6 = (t6[:, 0] << 20) | (t6[:, 1] << 16) | (t6[:, 2] << 12) | (t6[:, 3] << 8) | (t6[:, 4] << 4) | t6[:, 5]
-            idx6 += SHAPE_OFFSETS
-            v_old = float(worker_values[idx6].sum())
-            if use_tc:
-                # tcl
-                error = (z - v_old) / TOTAL_TUPLE_EVALS
-                a = worker_accum[idx6]
-                u = worker_updvu[idx6]
-                tc_rate = np.abs(a) / u
-                np.add.at(worker_values, idx6, error * tc_rate)
-                np.add.at(worker_accum,  idx6, error)
-                np.add.at(worker_updvu,  idx6, np.abs(error))
-            else:
-                # alpha OTD
-                delta = (0.1 / TOTAL_TUPLE_EVALS) * (z - v_old)
-                np.add.at(worker_values, idx6, delta)
-            v = float(worker_values[idx6].sum())
-        local_scores.append(env.total_score)
-        if env.total_score > best_local_score:
-            best_local_score = env.total_score
+            print(f"Worker 0 | Episode {current_ep:5d}/{total_episodes} | Recent Avg: {recent_avg:7.1f}", flush=True)
             if log_queue is not None:
-                log_queue.put({"type": "best_game", "score": env.total_score})
+                log_queue.put({"ep": current_ep, "avg_score": recent_avg, "score": scores[-1], "max_tile": 0})
+        
+        # periodic cp saving
+        if worker_id == 0 and chunk > 0 and SAVE_INTERVAL > 0 and (chunk * chunk_size) % SAVE_INTERVAL == 0:
+            save_model()
+            
+        max_chunk_score = np.max(scores)
+        if max_chunk_score > best_local_score:
+            best_local_score = max_chunk_score
+            if log_queue is not None:
+                boards_list = [[int(2**((b >> (i*4)) & 0xF)) if ((b >> (i*4)) & 0xF) > 0 else 0 for i in range(16)] for b in best_boards_64 if b != 0]
+                log_queue.put({"type": "best_game", "score": int(max_chunk_score), "boards": boards_list})
+                
     return local_scores
 
 
@@ -281,13 +173,13 @@ def main():
     global shared_values, shared_accum, shared_updvu
     global TABLE_VALUES, TABLE_ACCUM, TABLE_UPDVU
 
-    shared_values = mp.RawArray(ctypes.c_double, NUM_WEIGHTS)
-    shared_accum  = mp.RawArray(ctypes.c_double, NUM_WEIGHTS)
-    shared_updvu  = mp.RawArray(ctypes.c_double, NUM_WEIGHTS)
+    shared_values = mp.RawArray(ctypes.c_double, NUM_STAGES * NUM_WEIGHTS)
+    shared_accum  = mp.RawArray(ctypes.c_double, NUM_STAGES * NUM_WEIGHTS)
+    shared_updvu  = mp.RawArray(ctypes.c_double, NUM_STAGES * NUM_WEIGHTS)
 
-    TABLE_VALUES = np.frombuffer(shared_values, dtype=np.float64)
-    TABLE_ACCUM  = np.frombuffer(shared_accum,  dtype=np.float64)
-    TABLE_UPDVU  = np.frombuffer(shared_updvu,  dtype=np.float64)
+    TABLE_VALUES = np.frombuffer(shared_values, dtype=np.float64).reshape((NUM_STAGES, NUM_WEIGHTS))
+    TABLE_ACCUM  = np.frombuffer(shared_accum,  dtype=np.float64).reshape((NUM_STAGES, NUM_WEIGHTS))
+    TABLE_UPDVU  = np.frombuffer(shared_updvu,  dtype=np.float64).reshape((NUM_STAGES, NUM_WEIGHTS))
 
     TABLE_ACCUM[:] = TINY
     TABLE_UPDVU[:] = TINY
@@ -298,7 +190,7 @@ def main():
     worker_accum  = TABLE_ACCUM
     worker_updvu  = TABLE_UPDVU
     num_workers_est = min(32, mp.cpu_count()) # automatically use all available cpu cores
-    total_episodes = 6_000_000
+    total_episodes = 12_000_000
     num_episodes = total_episodes // num_workers_est
     all_scores = []
     
@@ -309,12 +201,13 @@ def main():
     writer = None
     try:
         from torch.utils.tensorboard import SummaryWriter
-        writer = SummaryWriter("runs/2048_TC_lambda_unoptimistic")
+        writer = SummaryWriter("runs/2048_compiled_fixed0")
     except ImportError:
         print("TensorBoard not available.")
 
     print("Starting parallel training")
     print(f"Total Episodes: {total_episodes:,} across {num_workers_est} CPU workers ({num_episodes:,} episodes each)\n")
+
 
 
     try:
@@ -364,7 +257,7 @@ def main():
             all_scores = []
 
     except KeyboardInterrupt:
-        print("\n[Ctrl+C detected] Gracefully shutting down workers and saving model...")
+        print("\n[Ctrl+C detected] Shutting down workers and saving model...")
         pool.terminate()
         pool.join()
         
@@ -372,7 +265,7 @@ def main():
         print(e)
 
     finally:
-        save_model()
+        save_model(blocking_save=False)
         if writer:
             writer.close()
         if 'all_scores' in locals() and all_scores:

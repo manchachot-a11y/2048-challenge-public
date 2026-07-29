@@ -117,16 +117,14 @@ class FastSGAI_2048(gymnasium.Env):
         return self._get_obs(), self._get_info("first_turn")
 
     def _add_new(self):
-        """Matches original's random-consumption pattern (including failed attempts)."""
-        new_val = random.choice([2, 4])
-        idx = random.randint(0, 15)  # mimic random.choice(range(16))
-        
-        if self.board_tuple[idx] == 0:
-            temp = list(self.board_tuple)
-            temp[idx] = new_val
-            self.board_tuple = tuple(temp)
-        else:
-            self._add_new()
+        empty_indices = [i for i, val in enumerate(self.board_tuple) if val == 0]
+        if not empty_indices:
+            return
+        idx = random.choice(empty_indices)
+        new_val = 2 if random.random() < 0.9 else 4
+        temp = list(self.board_tuple)
+        temp[idx] = new_val
+        self.board_tuple = tuple(temp)
 
     def step(self, action: int) -> Tuple:
         action_enum = Act2048(action)

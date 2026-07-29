@@ -44,6 +44,15 @@ def simulate_fast_move(board_tuple, action):
 def board_to_log2(board):
     return LOG2_ARRAY[list(board)]
 
+
+def board_to_uint64(board_tuple):
+    res = np.uint64(0)
+    for i in range(16):
+        val = board_tuple[i]
+        log2_val = LOG2_ARRAY[val]
+        res |= (np.uint64(log2_val) << (i * 4))
+    return res
+
 def tuple_to_index(t):
     if len(t) == 6:
         return (t[0] << 20) | (t[1] << 16) | (t[2] << 12) | (t[3] << 8) | (t[4] << 4) | t[5]
