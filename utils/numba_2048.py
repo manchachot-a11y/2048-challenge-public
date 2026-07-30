@@ -1,5 +1,5 @@
 import numpy as np
-from numba import njit, float64, uint64, int64
+from numba import njit
 from constants import PATTERNS_6, MSTD_THRESHOLDS, TILE_DOWNGRADE_THRESHOLD, pattern_to_shape
 
 # build n-tuple network offset table to fit fit tables in worker_values without overlap
@@ -31,7 +31,7 @@ def _cascade_left(row_tuple: tuple[int, int, int, int]):
                 score += (1 << board[inner])
                 board[inner + 1] = 0
             else:
-                break
+                continue
     return tuple(board), score
 
 def _init_luts():
@@ -68,7 +68,7 @@ _init_luts()
 @njit(cache=True)
 def execute_move(board, action):
     """
-    Executes a move on a 64-bit integer board
+    executes a move on a 64-bit integer board
     Returns (new_board, reward). If invalid, new_board == board and reward == 0.
     """
     new_board = np.uint64(0)
@@ -130,7 +130,7 @@ def add_random_tile(board):
 
 @njit(cache=True)
 def get_value(board, worker_values, stage_idx):
-    # tile downgrading
+    # tile downgrading eval
     max_tile = 0
     for i in range(16):
         t = (board >> (i * 4)) & 0xF
@@ -246,16 +246,9 @@ def update_weights(history_boards, history_rewards, history_stages, worker_value
                 
         v = get_value(board, worker_values, stage_idx)
 
-@njit(float64(uint64, float64[:, ::1], int64, int64), cache=True)
-def expectimax_afterstate_depth(board, worker_values, depth, stage_idx):
-    """
-    General depth Expectimax search over afterstate TD networks.
-    board is an AFTERSTATE.
-    get_value is ONLY evaluated on afterstates at depth == 0.
-    """
-    if depth == 0:
-        return get_value(board, worker_values, stage_idx)
-    
+@njit(cache=True)
+def get_expected_value_greedy(board, worker_values, stage_idx):
+    # chance node over random spawns followed by greedy evaluation
     empty_indices = []
     for i in range(16):
         if ((board >> (i * 4)) & 0xF) == 0:
@@ -264,35 +257,60 @@ def expectimax_afterstate_depth(board, worker_values, depth, stage_idx):
     if len(empty_indices) == 0:
         return get_value(board, worker_values, stage_idx)
         
-    expected_val = 0.0
+    expected_value = 0.0
     for idx in empty_indices:
-        # spawn 2 (90%)
-        s2 = board | (np.uint64(1) << (idx * 4))
-        best_s2 = -np.inf
-        has_s2 = False
-        for a2 in range(4):
-            after2, r2 = execute_move(s2, a2)
-            if after2 != s2:
-                has_s2 = True
-                v2 = r2 + expectimax_afterstate_depth(after2, worker_values, depth - 1, stage_idx)
-                if v2 > best_s2: best_s2 = v2
-        if not has_s2: best_s2 = 0.0
-        expected_val += 0.9 * best_s2
+        b2 = board | (np.uint64(1) << (idx * 4))
+        v2 = get_value(b2, worker_values, stage_idx)
+        expected_value += 0.5 * v2
         
-        # spawn 4 (10%)
-        s4 = board | (np.uint64(2) << (idx * 4))
-        best_s4 = -np.inf
-        has_s4 = False
-        for a2 in range(4):
-            after2, r2 = execute_move(s4, a2)
-            if after2 != s4:
-                has_s4 = True
-                v2 = r2 + expectimax_afterstate_depth(after2, worker_values, depth - 1, stage_idx)
-                if v2 > best_s4: best_s4 = v2
-        if not has_s4: best_s4 = 0.0
-        expected_val += 0.1 * best_s4
+        b4 = board | (np.uint64(2) << (idx * 4))
+        v4 = get_value(b4, worker_values, stage_idx)
+        expected_value += 0.5 * v4
         
-    return expected_val / len(empty_indices)
+    return expected_value / len(empty_indices)
+
+@njit(cache=True)
+def get_expected_value_1ply(board, worker_values, stage_idx):
+    # chance node over random spawns followed by 1-ply max
+    empty_indices = []
+    for i in range(16):
+        if ((board >> (i * 4)) & 0xF) == 0:
+            empty_indices.append(i)
+            
+    if len(empty_indices) == 0:
+        return get_value(board, worker_values, stage_idx)
+        
+    expected_value = 0.0
+    for idx in empty_indices:
+        # 2
+        b2 = board | (np.uint64(1) << (idx * 4))
+        best_2 = -np.inf
+        has_2 = False
+        for a in range(4):
+            after_2, r2 = execute_move(b2, a)
+            if after_2 != b2:
+                has_2 = True
+                val = r2 + get_expected_value_greedy(after_2, worker_values, stage_idx)
+                if val > best_2:
+                    best_2 = val
+        if not has_2: best_2 = 0.0
+        expected_value += 0.5 * best_2
+        
+        # 4
+        b4 = board | (np.uint64(2) << (idx * 4))
+        best_4 = -np.inf
+        has_4 = False
+        for a in range(4):
+            after_4, r4 = execute_move(b4, a)
+            if after_4 != b4:
+                has_4 = True
+                val = r4 + get_expected_value_greedy(after_4, worker_values, stage_idx)
+                if val > best_4:
+                    best_4 = val
+        if not has_4: best_4 = 0.0
+        expected_value += 0.5 * best_4
+        
+    return expected_value / len(empty_indices)
 
 @njit(cache=True)
 def play_expectimax_move(board, worker_values, depth, stage_idx):
@@ -301,7 +319,14 @@ def play_expectimax_move(board, worker_values, depth, stage_idx):
     for action in range(4):
         afterstate, reward = execute_move(board, action)
         if afterstate != board:
-            value = reward + expectimax_afterstate_depth(afterstate, worker_values, depth - 1, stage_idx)
+            if depth == 1:
+                value = reward + get_expected_value_greedy(afterstate, worker_values, stage_idx)
+            elif depth == 2:
+                value = reward + get_expected_value_1ply(afterstate, worker_values, stage_idx)
+            else:
+                # default to 1 ply if deeper unsupported
+                value = reward + get_expected_value_greedy(afterstate, worker_values, stage_idx)
+            
             if value > best_score:
                 best_score = value
                 best_action = action
@@ -319,18 +344,17 @@ def get_stage_idx(board):
         stage = 1
     return stage
 
-
 @njit(cache=True)
 def run_training_episodes(num_episodes, worker_values, worker_accum, worker_updvu, LAMBDA, use_tc):
     local_scores = np.zeros(num_episodes, dtype=np.uint32)
     max_steps = 20000
     
-    # Pre-allocate arrays for history
+    # pre-allocate arrays for history
     history_boards = np.zeros(max_steps, dtype=np.uint64)
     history_rewards = np.zeros(max_steps, dtype=np.float64)
     history_stages = np.zeros(max_steps, dtype=np.int32)
     
-    # NEW: Track best episode history
+    # track ep best history
     best_chunk_score = 0
     best_boards = np.zeros(max_steps, dtype=np.uint64)
     best_len = 0
@@ -349,7 +373,7 @@ def run_training_episodes(num_episodes, worker_values, worker_accum, worker_updv
             action = play_greedy_move(board, worker_values, stage_idx)
             afterstate, reward = execute_move(board, action)
             
-            # Stop if no move or max steps reached
+            # stop if no move or max steps
             if afterstate == board or step_idx >= max_steps:
                 break  
                 
@@ -366,11 +390,11 @@ def run_training_episodes(num_episodes, worker_values, worker_accum, worker_updv
         
         local_scores[ep] = total_score
         
-        # save if best chunk
+        # save if best in chunk
         if total_score > best_chunk_score:
             best_chunk_score = total_score
             best_boards[:step_idx] = history_boards[:step_idx]
             best_len = step_idx
             
-    # return both the scores and the best history
+    # return scores and best
     return local_scores, best_boards[:best_len]
