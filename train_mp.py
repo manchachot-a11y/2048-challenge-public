@@ -23,9 +23,10 @@ GAMMA = 1.0
 
 SAVE_INTERVAL = 1000        # set to 0 to disable
 
-MODEL_FILE = "models/compiled/2048_ntuple_weights0.npz"
+MODEL_FILE = "models/compiled/2048_ntuple_weights2.npz"
 
-# create shared memory arrays in RAM — TCL needs 3 parallel arrays
+# create shared memory arrays in RAM
+# TCL needs 3 parallel arrays
 shared_values = None
 shared_accum  = None
 shared_updvu  = None
@@ -59,8 +60,8 @@ def save_model(filepath=MODEL_FILE, blocking_save=False):
     def _save_bg():
         with _save_lock:
             try:
-                # Always prefer the main process TABLE variables if available, 
-                # otherwise fallback to worker arrays.
+                # always prefer the main process TABLE variables 
+                # fallback to worker arrays.
                 v = TABLE_VALUES if TABLE_VALUES is not None else worker_values
                 a = TABLE_ACCUM if TABLE_ACCUM is not None else worker_accum
                 u = TABLE_UPDVU if TABLE_UPDVU is not None else worker_updvu
@@ -77,7 +78,7 @@ def save_model(filepath=MODEL_FILE, blocking_save=False):
     if blocking_save:
         _save_bg()
     else:
-        # Non-daemon thread so it finishes writing even if main code wraps up soon
+        # non daemon thread so it finishes writing even if main code wraps up soon
         t = threading.Thread(target=_save_bg, daemon=False)
         t.start()
         return t
@@ -108,7 +109,7 @@ def load_model(filepath=MODEL_FILE):
                         TABLE_VALUES[s] = vals.flatten()
                         TABLE_ACCUM[s]  = accs.flatten()
                         TABLE_UPDVU[s]  = upds.flatten()
-                    print(f"Loaded legacy 1D TCL weights across all stages from {filepath}")
+                    print(f"Loaded 1D TCL weights across all stages from {filepath}")
                     return True
                 else:
                     print(f"Shape mismatch ({vals.shape} vs {TABLE_VALUES.shape}). Starting fresh.")
@@ -125,7 +126,7 @@ def value_heuristic_worker(board_log2):
 
 def worker_train_batch(args):
     """
-    Worker: plays episodes with Numba JIT engine.
+    Worker: plays episodes with Numba JIT
     """
     worker_id, num_episodes, start_ep, total_episodes, log_queue = args
     local_scores = []
@@ -139,7 +140,7 @@ def worker_train_batch(args):
         eps_to_run = chunk_size if chunk < num_chunks else remainder
         current_ep = start_ep + (chunk * chunk_size)
         
-        # determine if we should use tc for this chunk
+        # determine if using tc for this chunk
         use_tc = (current_ep >= int(total_episodes * 0.9))
         
         # run the numba jit compiled trraining loop
@@ -190,7 +191,7 @@ def main():
     worker_accum  = TABLE_ACCUM
     worker_updvu  = TABLE_UPDVU
     num_workers_est = min(32, mp.cpu_count()) # automatically use all available cpu cores
-    total_episodes = 12_000_000
+    total_episodes = 20_000_000
     num_episodes = total_episodes // num_workers_est
     all_scores = []
     
@@ -201,14 +202,12 @@ def main():
     writer = None
     try:
         from torch.utils.tensorboard import SummaryWriter
-        writer = SummaryWriter("runs/2048_compiled_fixed0")
+        writer = SummaryWriter("runs/2048_compiled_fixed2")
     except ImportError:
         print("TensorBoard not available.")
 
     print("Starting parallel training")
     print(f"Total Episodes: {total_episodes:,} across {num_workers_est} CPU workers ({num_episodes:,} episodes each)\n")
-
-
 
     try:
         with mp.Pool(num_workers_est, initializer=init_worker, initargs=(shared_values, shared_accum, shared_updvu)) as pool:

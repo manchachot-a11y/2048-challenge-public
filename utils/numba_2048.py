@@ -31,7 +31,7 @@ def _cascade_left(row_tuple: tuple[int, int, int, int]):
                 score += (1 << board[inner])
                 board[inner + 1] = 0
             else:
-                continue
+                break
     return tuple(board), score
 
 def _init_luts():
@@ -68,7 +68,7 @@ _init_luts()
 @njit(cache=True)
 def execute_move(board, action):
     """
-    executes a move on a 64-bit integer board
+    Executes a move on a 64-bit integer board
     Returns (new_board, reward). If invalid, new_board == board and reward == 0.
     """
     new_board = np.uint64(0)
@@ -259,10 +259,12 @@ def get_expected_value_greedy(board, worker_values, stage_idx):
         
     expected_value = 0.0
     for idx in empty_indices:
+        # 2 (90%)
         b2 = board | (np.uint64(1) << (idx * 4))
         v2 = get_value(b2, worker_values, stage_idx)
         expected_value += 0.5 * v2
         
+        # 4 (10%)
         b4 = board | (np.uint64(2) << (idx * 4))
         v4 = get_value(b4, worker_values, stage_idx)
         expected_value += 0.5 * v4
@@ -282,7 +284,7 @@ def get_expected_value_1ply(board, worker_values, stage_idx):
         
     expected_value = 0.0
     for idx in empty_indices:
-        # 2
+        # 2 (90%)
         b2 = board | (np.uint64(1) << (idx * 4))
         best_2 = -np.inf
         has_2 = False
@@ -296,7 +298,7 @@ def get_expected_value_1ply(board, worker_values, stage_idx):
         if not has_2: best_2 = 0.0
         expected_value += 0.5 * best_2
         
-        # 4
+        # 4 (10%)
         b4 = board | (np.uint64(2) << (idx * 4))
         best_4 = -np.inf
         has_4 = False
@@ -308,7 +310,7 @@ def get_expected_value_1ply(board, worker_values, stage_idx):
                 if val > best_4:
                     best_4 = val
         if not has_4: best_4 = 0.0
-        expected_value += 0.5 * best_4
+        expected_value += 5 * best_4
         
     return expected_value / len(empty_indices)
 
@@ -340,8 +342,10 @@ def get_stage_idx(board):
         if t > max_tile:
             max_tile = t
     stage = 0
-    if max_tile >= MSTD_THRESHOLDS[0]:
-        stage = 1
+    # check against the 3 thresholds
+    for i in range(len(MSTD_THRESHOLDS)):
+        if max_tile >= MSTD_THRESHOLDS[i]:
+            stage = i + 1
     return stage
 
 @njit(cache=True)
